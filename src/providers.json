@@ -819,5 +819,12 @@
     ],
     "chainId": 222222,
     "explorer": "https://explorer.evm.hydration.cloud"
+  },
+  "qom_chain": {
+    "rpc": [
+      "https://rpc.qomx.io"
+    ],
+    "chainId": 33303,
+    "explorer": "https://scan.qomx.io"
   }
 }
