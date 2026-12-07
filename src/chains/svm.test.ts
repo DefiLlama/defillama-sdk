@@ -293,6 +293,17 @@ describe('chains.svm live (solana mainnet)', () => {
     expect(Math.abs(res[0].uiAmount - direct.uiAmount) / direct.uiAmount).toBeLessThan(0.01)
   })
 
+  test('getTokenSupplies applies the Token-2022 ScaledUiAmount multiplier like getTokenSupply', async () => {
+    // xStocks SPYx and NVDAx: Token-2022 mints whose ScaledUiAmount multiplier is above 1
+    const scaled = ['XsoCS1TfEyfFhfvj8EtZ528L3CaKBDBRqRapnBbDF2W', 'Xsc9qvGR1efVDFGLrVsmkzv3qi45LTBjeUKSPmx9qEh']
+    const res = await svm.getTokenSupplies({ tokens: scaled })
+    for (const [i, token] of scaled.entries()) {
+      const direct = await svm.getTokenSupply({ token })
+      expect(Number(direct.uiAmount) / (Number(direct.amount) / 10 ** direct.decimals)).toBeGreaterThan(1.0001)
+      expect(Math.abs(res[i].uiAmount - direct.uiAmount) / direct.uiAmount).toBeLessThan(0.0001)
+    }
+  })
+
   test('getAccounts preserves order with nulls for unknown accounts', async () => {
     const random = svm.base58Encode(require('crypto').randomBytes(32))
     const res = await svm.getAccounts({ accounts: [USDC, random, USDT] })
