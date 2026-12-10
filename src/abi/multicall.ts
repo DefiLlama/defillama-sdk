@@ -33,6 +33,17 @@ export const MULTICALL_ADDRESS_OPTIMISM =
 
 export const AGGREGATE_SELECTOR = "0x252dba42";
 
+const AGGREGATE_PARAM_TYPES = [
+  ethers.ParamType.from({
+    components: [
+      { name: "target", type: "address" },
+      { name: "callData", type: "bytes" },
+    ],
+    name: "data",
+    type: "tuple[]",
+  }),
+];
+
 // Legacy multicall (aggregate only: one reverting call reverts the whole batch). Used when multicall3 is not
 // available: chains without a multicall3 deployment, and blocks older than the multicall3 deployment (multicall3.ts).
 // A chain whose multicall3 exists from block 1 has no entry here.
@@ -89,19 +100,11 @@ async function executeCalls(
   chain: Chain,
   block?: string | number
 ) {
-  if (await networkSupportsMulticall(chain)) {
+  const supportsMulticall = await networkSupportsMulticall(chain);
+  if (supportsMulticall) {
     try {
       const multicallData = ethers.AbiCoder.defaultAbiCoder().encode(
-        [
-          ethers.ParamType.from({
-            components: [
-              { name: "target", type: "address" },
-              { name: "callData", type: "bytes" },
-            ],
-            name: "data",
-            type: "tuple[]",
-          }),
-        ],
+        AGGREGATE_PARAM_TYPES,
         [contractCalls.map((call) => [call.to, call.data])]
       );
       const address = await multicallAddressOrThrow(chain);
@@ -138,7 +141,7 @@ async function executeCalls(
 
   return runInPromisePool({
     items: contractCalls,
-    concurrency: await networkSupportsMulticall(chain) ? 2 : 10,
+    concurrency: supportsMulticall ? 2 : 10,
     processor: async ({ to, data }: any) => {
       let result = null
       try {

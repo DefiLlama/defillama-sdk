@@ -5,69 +5,83 @@ function isNumberOrBigNumber(value: any) {
   return typeof value === 'bigint' || typeof value === "number"
 }
 
-function stringifyBigNumbers(result: any) {
-  let final: any = { ...result }
-  if (Array.isArray(result))
-    final = [...result]
-  Object.keys(result).forEach((key) => {
-    if (isNumberOrBigNumber(result[key]))
-      final[key] = result[key].toString()
-    else if (typeof result[key] === "object")
-      final[key] = stringifyBigNumbers(result[key])
-    else
-      final[key] = result[key]
-  });
+function stringifyBigNumbers(result: any): any {
+  if (result === null || result === undefined) return result
+  if (Array.isArray(result)) {
+    const len = result.length
+    const final: any = new Array(len)
+    for (let i = 0; i < len; i++) {
+      const val = result[i]
+      if (isNumberOrBigNumber(val)) final[i] = val.toString()
+      else if (val !== null && typeof val === "object") final[i] = stringifyBigNumbers(val)
+      else final[i] = val
+    }
+    return final
+  }
+  const final: any = {}
+  const keys = Object.keys(result)
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i]
+    const val = result[key]
+    if (isNumberOrBigNumber(val)) final[key] = val.toString()
+    else if (val !== null && typeof val === "object") final[key] = stringifyBigNumbers(val)
+    else final[key] = val
+  }
   return final
 }
 
 export default function (results: ethers.Result, { functionABI, chain }: { functionABI?: ethers.FunctionFragment, chain?: string } = {}) {
-  let response: any
   if (typeof results === "string" || typeof results === "boolean")
     return results
 
   if (isNumberOrBigNumber(results))
     return results.toString();
 
-  response = stringifyBigNumbers(results)
+  const response = stringifyBigNumbers(results)
 
   if (functionABI && functionABI.outputs) {
-    functionABI.outputs.map((componentDefinition, i) => {
+    const outputs = functionABI.outputs
+    for (let i = 0; i < outputs.length; i++) {
+      const componentDefinition = outputs[i]
       setComponentDetails(response[i], componentDefinition, chain)
-      setNameAndTranformAddress({ response, componentDefinition, chain, index: i })
-    })
+      setNameAndTranformAddress(response, componentDefinition, chain, i)
+    }
   }
 
-  if (response instanceof Array)
-    if (response.length === 1)
-      return response[0]
+  if (Array.isArray(response) && response.length === 1)
+    return response[0]
 
   return response;
 }
 
 function setComponentDetails(component: any, componentDefinition: any, chain?: string) {
-  if (componentDefinition.type === "tuple[]")
-    return component.map((item: any) => setDetails(item, chain));
-
-  if (componentDefinition.type === "tuple")
-    return setDetails(component, chain)
-
-  function setDetails(value: any, chain?: string) {
+  if (componentDefinition.type === "tuple[]") {
     const definitions = componentDefinition.components || componentDefinition.arrayChildren.components
-    definitions.map((def: any, i: number) => {
-      setComponentDetails(value[i], def, chain)
-      setNameAndTranformAddress({ response: value, componentDefinition: def, chain, index: i })
-    })
+    for (let j = 0; j < component.length; j++) {
+      setDetails(component[j], definitions, chain)
+    }
+    return
+  }
+
+  if (componentDefinition.type === "tuple") {
+    const definitions = componentDefinition.components || componentDefinition.arrayChildren.components
+    setDetails(component, definitions, chain)
   }
 }
 
-function setNameAndTranformAddress({ response, componentDefinition, chain, index }: { response: any, componentDefinition: any, chain?: string, index: number, }) {
+function setDetails(value: any, definitions: any[], chain?: string) {
+  for (let i = 0; i < definitions.length; i++) {
+    const def = definitions[i]
+    setComponentDetails(value[i], def, chain)
+    setNameAndTranformAddress(value, def, chain, i)
+  }
+}
 
+function setNameAndTranformAddress(response: any, componentDefinition: any, chain: string | undefined, index: number) {
   if (chain === 'tron' && componentDefinition.type === 'address') {
     response[index] = evmToTronAddress(response[index])
   }
 
   if (componentDefinition?.name)
     response[componentDefinition.name] = response[index]
-
-  return response
 }

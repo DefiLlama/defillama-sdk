@@ -25,6 +25,9 @@ async function getChainData() {
     // fix for zksync era name clash
     const eteriaListing = chainData.find((i: any) => i.chainId === 140)
     if (eteriaListing) eteriaListing.shortName = 'eteria'
+    // fix for LayerZero Zero (chainId 33002) clashing with Singularity ZERO (chainId 12052)
+    const singularityZero = chainData.find((i: any) => i.chainId === 12052)
+    if (singularityZero) singularityZero.shortName = 'singularity_zero'
 
     return chainData
   } catch (e) {
@@ -241,6 +244,9 @@ const chainShortNameMapping = {
   robinhood: 'robinhoodchain',
   bcypher: 'bchyper',
   area: 'areum',
+  maya_l2: 'maya',
+  proptech: 'ptek',
+  zero: 'zero_evm',
 }
 
 async function filterForWorkingRPCs(rpc: string[], chain: string, chainId: number): Promise<string[]> {

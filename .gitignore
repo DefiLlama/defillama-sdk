@@ -8,3 +8,4 @@ depRepos
 temp
 *.log
 .claude
+.agents

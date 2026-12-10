@@ -95,7 +95,7 @@ async function _getLogs(params: GetLogsOptions): Promise<{ output: EventLog[] }>
     try {
       const partLogs = await provider.getLogs(logParams);
       recordLogs('rpc', params.chain, partLogs.length);
-      logs = logs.concat(partLogs as EventLog[]);
+      for (let i = 0; i < partLogs.length; i++) logs.push(partLogs[i] as EventLog);
       currentBlock = nextBlock;
     } catch (e) {
 
