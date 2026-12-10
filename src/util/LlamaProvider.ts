@@ -26,6 +26,14 @@ type ProviderConfigMap = {
 
 const rpcRequestCounter = {} as Record<string, number>
 
+// Multicall3, at this address on most EVM chains: getBlockNumber() returns block.number of the block an eth_call runs in
+const MULTICALL3 = '0xcA11bde05977b3631167028862bE2a173976CA11'
+const GET_BLOCK_NUMBER = '0x42cbb15c'
+const HEAD_TOLERANCE = 10 // blocks the head can move while a probe runs
+const MAX_FAILED_PROBES = 3 // an rpc whose probe failed this many times is no longer judged
+
+type BlockTagCheck = { ignoresTag?: boolean, head?: number, failures: number, probe?: Promise<boolean> }
+
 
 export class LlamaProvider extends FallbackProvider {
   isCustomLlamaProvider = true
@@ -34,6 +42,7 @@ export class LlamaProvider extends FallbackProvider {
   _isReady: Promise<void>
   chainName: string
   chainId: number
+  blockTagChecks: Record<string, BlockTagCheck> = {} // by rpc url, see _ignoresBlockTag
 
   constructor({
     providers, chainId, chainName, archivalRPCs,
@@ -89,6 +98,29 @@ export class LlamaProvider extends FallbackProvider {
           debugLog(`${_this.chainName} skipping RPC ${url} is not working, error: ${(e as any).message}`)
         _this._removeProvider(url)
       }
+    }
+  }
+
+  // Some public rpcs run eth_call at the latest block whatever block they are asked for, and answer without an error
+  // (https://github.com/DefiLlama/defillama-sdk/issues/306). The first time an rpc would serve a historical call or getBalance,
+  // it is asked for Multicall3.getBlockNumber() at that block: a node that keeps history returns the block (the next one on chains
+  // that run eth_call in the next block's context), one that ignores the tag returns its head.
+  // Returns true when the rpc should be tried after the others for this read: it ignores the tag, or its probe just failed.
+  async _ignoresBlockTag(url: string, block: number): Promise<boolean> {
+    const check = this.blockTagChecks[url] ??= { failures: 0 }
+    while (check.probe) { // concurrent reads on one rpc share its probe
+      const tryLast = await check.probe
+      if (tryLast && check.ignoresTag === undefined) return true // the probe failed: tried last for this read as well
+    }
+    if (check.ignoresTag !== undefined) return check.ignoresTag
+    if (check.failures >= MAX_FAILED_PROBES) return false
+    // a block this close to the last head seen cannot be told apart from it, and an rpc at its head answers it the same way
+    if (check.head !== undefined && block >= check.head - HEAD_TOLERANCE) return false
+    const probe = check.probe = probeBlockTag(url, block, check, this.chainName)
+    try {
+      return await probe
+    } finally {
+      if (check.probe === probe) check.probe = undefined
     }
   }
 
@@ -163,7 +195,17 @@ export class LlamaProvider extends FallbackProvider {
     //   (runners as any) = hostString.split(',').map(host => ({ url: host  }))
     // }
 
-    for (const runner of runners) {
+    // historical call / getBalance: rpcs that run it at the latest block are tried after the others, see _ignoresBlockTag
+    const historicalBlock = isArchivalRequest ? blockTagNumber(params[1]) : undefined
+    const triedLast = new Set<string>()
+
+    for (let i = 0; i < runners.length; i++) {
+      const runner = runners[i]
+      if (historicalBlock !== undefined && !triedLast.has(runner.url) && await this._ignoresBlockTag(runner.url, historicalBlock)) {
+        triedLast.add(runner.url)
+        runners.push(runner) // still tried, so a read that got an answer before still gets one
+        continue
+      }
       try {
         recordMethod(method, this.chainName) // per attempt: call stats count requests, not successes
         const result = await (httpRPC as any)[method](runner.url, params)
@@ -279,6 +321,36 @@ export function getProvider(chain: Chain = "ethereum", _getArchivalNode = false)
   return providers[chainKey]
 }
 
+
+// the block number of a call / getBalance block tag; undefined for latest, pending, safe, finalized and earliest
+function blockTagNumber(blockTag: any): number | undefined {
+  if (typeof blockTag === 'number' || typeof blockTag === 'bigint') return Number(blockTag)
+  if (typeof blockTag === 'string' && /^0x[0-9a-f]{1,16}$/i.test(blockTag)) return parseInt(blockTag, 16)
+  return undefined
+}
+
+// One probe of `url` at `block`, recorded in `check`. Returns whether the rpc should be tried after the others for the read that asked.
+async function probeBlockTag(url: string, block: number, check: BlockTagCheck, chainName: string): Promise<boolean> {
+  try {
+    const result = await httpRPC.call(url, [{ to: MULTICALL3, data: GET_BLOCK_NUMBER }, block])
+    if (result === '0x') return check.ignoresTag = false // no Multicall3 at that block, nothing to judge by
+    const ranAt = Number(BigInt(result))
+    if (ranAt === block || ranAt === block + 1) return check.ignoresTag = false
+    const head = await httpRPC.getBlockNumber(url)
+    if (head - block <= HEAD_TOLERANCE) {
+      check.head = head
+      return false
+    }
+    // a number far from the head as well, like the parent chain block that block.number gives on Arbitrum-family chains, says nothing
+    check.ignoresTag = Math.abs(head - ranAt) <= HEAD_TOLERANCE
+    if (check.ignoresTag) debugLog(`${chainName}: ${url} runs historical calls at its latest block, it is tried after the other rpcs`)
+    return check.ignoresTag
+  } catch (e) {
+    // pruned, rate limited or down: tried after the others for this read, probed again on the next one
+    check.failures++
+    return true
+  }
+}
 
 function toHex(n: number | string) {
   if (typeof n === 'string') return n
