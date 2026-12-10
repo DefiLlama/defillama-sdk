@@ -33,8 +33,7 @@ export async function getCurrentBlocks(chains: Chain[] | undefined = undefined) 
   if (chains)
     chains = chains.filter(i => i !== "ethereum")
 
-  const block = await getBlock('ethereum')
-  const chainBlocks = await getChainBlocks(undefined, chains);
+  const [block, chainBlocks] = await Promise.all([getBlock('ethereum'), getChainBlocks(undefined, chains)]);
   chainBlocks['ethereum'] = block.block;
   return {
     timestamp: block.timestamp,
@@ -415,9 +414,8 @@ async function _lookupBlock(
 
   try {
     let floor = getFloorBlock()
-    const cachedLow = getLowBlock()
+    const { low: cachedLow, high: cachedHigh } = getCachedBounds()
     if (cachedLow && cachedLow.number >= floor) updateBounds(cachedLow, false)
-    const cachedHigh = getHighBlock()
     if (cachedHigh) updateBounds(cachedHigh, false)
 
     // anchor on the chain head unless the cache already has a block after the timestamp
@@ -524,16 +522,19 @@ async function _lookupBlock(
     return Math.min(Math.max(value, min), max)
   }
 
-  function getLowBlock() {
-    return Object.values(getChainBlockTimeCache(chain))
-      .filter(i => i.timestamp < timestamp)
-      .sort((a, b) => b.timestamp - a.timestamp)[0]
-  }
-
-  function getHighBlock() {
-    return Object.values(getChainBlockTimeCache(chain))
-      .filter(i => i.timestamp > timestamp)
-      .sort((a, b) => a.timestamp - b.timestamp)[0]
+  function getCachedBounds() {
+    const cache = getChainBlockTimeCache(chain)
+    let low: TimestampBlock | undefined
+    let high: TimestampBlock | undefined
+    for (const key in cache) {
+      const entry = cache[key]
+      if (entry.timestamp < timestamp) {
+        if (!low || entry.timestamp > low.timestamp) low = entry
+      } else if (entry.timestamp > timestamp) {
+        if (!high || entry.timestamp < high.timestamp) high = entry
+      }
+    }
+    return { low, high }
   }
 }
 

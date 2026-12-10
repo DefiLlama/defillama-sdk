@@ -82,8 +82,8 @@ export const CHAINS: Record<string, UtxoChainConfig> = {
   },
   bsv: {
     decimals: 8,
-    // whatsonchain throttles aggressively and answers with a body missing `confirmed`
-    endpoints: ['https://api.whatsonchain.com/v1/bsv/main'],
+    // whatsonchain throttles aggressively and answers with a body missing `confirmed`; bitails serves the same `/address/<a>/balance` shape
+    endpoints: ['https://api.whatsonchain.com/v1/bsv/main', 'https://api.bitails.io'],
     concurrency: 1,
   },
   zcash: {

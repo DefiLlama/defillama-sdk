@@ -29,13 +29,12 @@ export function convertToBigInt(value: any) {
       } else {
         // NOTE: unforutenately BigInt doesn't support negative exponents, so this ends up being 0
         exponent = exponent * -1
-        final = BigInt(lead) / BigInt('1' + Array(exponent).fill(0).join(''))
+        final = BigInt(lead) / BigInt('1' + '0'.repeat(exponent))
       }
       return BigInt(final)
     }
     return BigInt(value)
   }
-  if (typeof value === 'string') return BigInt(value);
   throw new Error(`Invalid balance: ${balance}`)
 }
 
@@ -79,7 +78,8 @@ export function sumSingleBalance(
   chain?: string,
 ) {
   if (typeof balance === 'bigint') balance = balance.toString()
-  isValidNumber(balance)
+  if (balance === null || balance === undefined || isNaN(+balance))
+    throw new Error(`Invalid balance: ${balance} - ${token}`)
 
   if (+balance === 0) return;
 
@@ -96,23 +96,17 @@ export function sumSingleBalance(
     throw new Error('Missing token address/symbol')
   }
   if (typeof balance === 'number' || (balances[token] && typeof balances[token] === 'number')) {
-    const prevBalance = +(balances.hasOwnProperty(token) ? balances[token] : 0)
+    const prevBalance = +(Object.prototype.hasOwnProperty.call(balances, token) ? balances[token] : 0)
     if (typeof prevBalance !== 'number' || isNaN(prevBalance))
       throw new Error(`Trying to merge token balance and coingecko amount for ${token} current balance: ${balance} previous balance: ${balances[token]}`)
     const value = prevBalance + +balance
-    isValidNumber(value)
+    if (isNaN(value))
+      throw new Error(`Invalid balance: ${balance} - ${token}`)
     balances[token] = value
   } else {
     const prevBalance = convertToBigInt(balances[token]);
     const value = (prevBalance + convertToBigInt(balance))
-    isValidNumber(value);
     balances[token] = value.toString();
-  }
-
-  function isValidNumber(value: any) {
-    if (typeof value === 'bigint') return;
-    if ([null, undefined].includes(value) || isNaN(+value))
-      throw new Error(`Invalid balance: ${balance} - ${token}`)
   }
 }
 
@@ -167,9 +161,12 @@ export function sumChainTvls(
 export function getUniqueAddresses(addresses: string[], chain?: string): string[] {
   if (!addresses.length) return []
   const isTronChain = chain === 'tron'
-  const set = {} as { [address: string]: boolean }
-  addresses.forEach(i => set[isTronChain && i.includes('T') ? i : i.toLowerCase()] = true)
-  return Object.keys(set)
+  const set = new Set<string>()
+  for (let i = 0; i < addresses.length; i++) {
+    const addr = addresses[i]
+    set.add(isTronChain && addr.includes('T') ? addr : addr.toLowerCase())
+  }
+  return Array.from(set)
 }
 
 export function getProviderUrl(provider: any) {

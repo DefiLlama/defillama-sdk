@@ -819,5 +819,11 @@
     ],
     "chainId": 222222,
     "explorer": "https://explorer.evm.hydration.cloud"
+  },
+  "somnia_tokyo": {
+    "rpc": [
+      "https://api.tokyo.infra.mainnet.somnia.network"
+    ],
+    "chainId": 50321
   }
 }

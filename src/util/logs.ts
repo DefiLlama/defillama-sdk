@@ -195,18 +195,22 @@ export async function getLogs(
 
   /* ---------------------------- Return result ----------------------------- */
 
-  let out: any[] = [];
+  const out: any[] = [];
   for (const c of caches) {
     const { fromBlock: cStart, toBlock: cEnd } = c.metadata;
     if (fromBlock! > cEnd || toBlock! < cStart) continue;
 
-    const filtered = c.logs
-      .filter((i: EventLog) => i.blockNumber >= fromBlock! && i.blockNumber <= toBlock!)
-      .map(transformLog);
+    const filtered: any[] = [];
+    for (let j = 0; j < c.logs.length; j++) {
+      const item = c.logs[j];
+      if (item.blockNumber >= fromBlock! && item.blockNumber <= toBlock!) {
+        filtered.push(transformLog(item));
+      }
+    }
 
     if (processor) await processor(filtered);
     // Always include filtered logs in the return value, even when a processor is provided
-    out = out.concat(filtered); // use concat instead of ... to avoid running into issues with large arrays (RangeError: Maximum call stack size exceeded)
+    for (let j = 0; j < filtered.length; j++) out.push(filtered[j]);
   }
 
   return out;
@@ -291,23 +295,29 @@ export async function getLogs(
   }
 
   function dedupLogs(...arr: EventLog[][]) {
-    const seen = new Set();
-    return arr.flat().filter((i: EventLog) => {
-      const key = `${i.transactionHash}-${(i as any).logIndex ?? i.index}`;
-      if (
-        !(
-          i.hasOwnProperty("logIndex") ||
-          i.hasOwnProperty("index")
-        ) ||
-        !i.hasOwnProperty("transactionHash")
-      ) {
-        debugLog("Missing crucial field", i);
-        throw new Error("Missing crucial field: logIndex/index");
+    const seen = new Set<string>();
+    const out: EventLog[] = [];
+    for (let a = 0; a < arr.length; a++) {
+      const list = arr[a];
+      for (let idx = 0; idx < list.length; idx++) {
+        const i = list[idx];
+        if (
+          !(
+            Object.prototype.hasOwnProperty.call(i, "logIndex") ||
+            Object.prototype.hasOwnProperty.call(i, "index")
+          ) ||
+          !Object.prototype.hasOwnProperty.call(i, "transactionHash")
+        ) {
+          debugLog("Missing crucial field", i);
+          throw new Error("Missing crucial field: logIndex/index");
+        }
+        const key = `${i.transactionHash}-${(i as any).logIndex ?? i.index}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push(i);
       }
-      if (seen.has(key)) return false;
-      seen.add(key);
-      return true;
-    });
+    }
+    return out;
   }
 
   async function _getCache(): Promise<logCache[]> {
@@ -366,29 +376,30 @@ export function trimCachesForStorage(caches: logCache[], maxLogs = 200_000): log
   }
 
   return trimmed.map(c => {
-    const clone: any = { logs: c.logs, metadata: JSON.parse(JSON.stringify(c.metadata)) }
+    const clone: any = { logs: c.logs, metadata: { ...c.metadata } }
     if (c.logs.length > maxLogs) {
       const sorted = [...c.logs].sort((a: any, b: any) => b.blockNumber - a.blockNumber)
-      let kept = sorted.slice(0, maxLogs)
-      const oldestKept = kept[kept.length - 1].blockNumber
-      const heldInOldest = sorted.filter((i: any) => i.blockNumber === oldestKept).length
-      const keptInOldest = kept.filter((i: any) => i.blockNumber === oldestKept).length
-      if (heldInOldest === keptInOldest) {
+      const oldestKept = sorted[maxLogs - 1].blockNumber
+      const splitInsideBlock = maxLogs < sorted.length && sorted[maxLogs].blockNumber === oldestKept
+      if (!splitInsideBlock) {
+        clone.logs = sorted.slice(0, maxLogs)
         clone.metadata.fromBlock = oldestKept
       } else {
         // the cut landed inside oldestKept, so drop it: claiming to cover a block we only hold part
         // of would make every later read of this range silently under-report that block
-        const whole = kept.filter((i: any) => i.blockNumber > oldestKept)
-        if (whole.length) {
-          kept = whole
+        let endWhole = maxLogs - 1
+        while (endWhole > 0 && sorted[endWhole - 1].blockNumber === oldestKept) endWhole--
+        if (endWhole > 0) {
+          clone.logs = sorted.slice(0, endWhole)
           clone.metadata.fromBlock = oldestKept + 1
         } else {
           // the budget does not stretch to one block, keep that block whole rather than lie about it
-          kept = sorted.filter((i: any) => i.blockNumber === oldestKept)
+          let endBlock = maxLogs
+          while (endBlock < sorted.length && sorted[endBlock].blockNumber === oldestKept) endBlock++
+          clone.logs = sorted.slice(0, endBlock)
           clone.metadata.fromBlock = oldestKept
         }
       }
-      clone.logs = kept
     }
     return clone
   })
@@ -468,8 +479,16 @@ export async function getLogParams(
   if (!toBlock && !toTimestamp)
     throw new Error("toBlock or toTimestamp is required");
 
-  if (!fromBlock) fromBlock = await getBlockNumber(chain, fromTimestamp);
-  if (!toBlock) toBlock = await getBlockNumber(chain, toTimestamp);
+  if (!fromBlock && !toBlock) {
+    ;[fromBlock, toBlock] = await Promise.all([
+      getBlockNumber(chain, fromTimestamp),
+      getBlockNumber(chain, toTimestamp),
+    ]);
+  } else if (!fromBlock) {
+    fromBlock = await getBlockNumber(chain, fromTimestamp);
+  } else if (!toBlock) {
+    toBlock = await getBlockNumber(chain, toTimestamp);
+  }
   if (!fromBlock || !toBlock)
     throw new Error("fromBlock and toBlock must be > 0");
 

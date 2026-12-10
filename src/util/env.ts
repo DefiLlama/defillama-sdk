@@ -11,10 +11,18 @@ const isDebugLevel3 = process.env.LLAMA_SDK_DEBUG_LEVEL_3 === 'true'
 
 const defaultEnvValues = {
   EVMOS_MULTICALL_CHUNK_SIZE: "3", // evmos reduced gas limit, this is a workaround to make multicall work
-  CRONOS_MULTICALL_CHUNK_SIZE: "10", // cronos reduced gas limit, this is a workaround to make multicall work
-  HEDERA_MULTICALL_CHUNK_SIZE: "50", // cronos reduced gas limit, this is a workaround to make multicall work
+  HEDERA_MULTICALL_CHUNK_SIZE: "50",
   KATANA_MULTICALL_CHUNK_SIZE: "50",
-  ARC_MULTICALL_CHUNK_SIZE: "50", // moved here from adapters/dimension-adapters env defaults
+  QUAI_RPC_GET_LOGS_CONCURRENCY_LIMIT: "5",
+  ELYSIUM_RPC_MAX_PARALLEL: "5",
+  ELYSIUM_RPC_GET_LOGS_CONCURRENCY_LIMIT: "1",
+  PLASMA_RPC_MAX_PARALLEL: "5",
+  PLASMA_RPC_GET_LOGS_CONCURRENCY_LIMIT: "2",
+  BITKUB_RPC_MAX_PARALLEL: "10",
+  BITKUB_RPC_GET_LOGS_CONCURRENCY_LIMIT: "10",
+  FLARE_RPC_MAX_PARALLEL: "10",
+  FLARE_RPC_GET_LOGS_CONCURRENCY_LIMIT: "5",
+  DOMA_RPC_GET_LOGS_CONCURRENCY_LIMIT: "2",
   // INTERNAL_SDK_CACHE_FILE: './cache.json', // deprecated
   TRON_RPC_CONCURRENCY_LIMIT: '1',
   LLAMA_INDEXER_ADDRESS_CHUNK_SIZE: '20',
@@ -29,6 +37,8 @@ const defaultEnvValues = {
   OZONE_RPC: "https://node1.ozonechain.io",
   ZETA_RPC: "https://zetachain-evm.blockpi.network/v1/rpc/public,https://zetachain-mainnet-archive.allthatnode.com:8545",
   DEFIVERSE_RPC: "https://rpc.defi-verse.org/",
+  ELYSIUM_RPC: "https://elysium.drpc.org,https://rpc.elysium.kinetiq.xyz",
+  MANTRA_ARCHIVAL_RPC: "https://evm.archive.mantrachain.io,https://blockscout.mantrascan.io/api/eth-rpc",
 } as {
   [key: string]: string
 }
@@ -60,9 +70,9 @@ export function getChainId(chain: string, chainId: number): number {
 }
 
 export function getMaxParallelRequests(chain: string): number {
-  const chainKey = `${chain}_RPC_MAX_PARALLEL`
-  if (getEnvValue(chainKey)) return +getEnvValue(chainKey)!
-  if (['harmony', 'avax'].includes(chain)) return 20
+  const val = getEnvValue(`${chain}_RPC_MAX_PARALLEL`)
+  if (val) return +val
+  if (chain === 'harmony' || chain === 'avax') return 20
   return +getEnvValue('MAX_PARALLEL', '100')!
 }
 
@@ -117,15 +127,14 @@ export function getEnvMulticallAddress(chain: string): string | undefined {
 }
 
 export function getDefaultChunkSize(chain: string) {
-  const key = chain + '_MULTICALL_CHUNK_SIZE'
-  if (getEnvValue(key)) return +getEnvValue(key)!
-  if (chain === 'cronos') return 50
+  const val = getEnvValue(chain + '_MULTICALL_CHUNK_SIZE')
+  if (val) return +val
   return +(getEnvValue('MULTICALL_CHUNK_SIZE', '300')!)
 }
 
 export function getBatchMaxCount(chain: string): number {
-  const key = chain + '_BATCH_MAX_COUNT'
-  if (getEnvValue(key)) return +getEnvValue(key)!
+  const val = getEnvValue(chain + '_BATCH_MAX_COUNT')
+  if (val) return +val
   switch (chain) {
     case 'zkfair': return 1
     default: return +getEnvValue('BATCH_MAX_COUNT', '5')!
@@ -133,8 +142,8 @@ export function getBatchMaxCount(chain: string): number {
 }
 
 export function getArchivalRPCs(chain: string): string[] {
-  const key = chain + '_ARCHIVAL_RPC'
-  if (getEnvValue(key)) return getEnvValue(key)!.split(',')
+  const val = getEnvValue(chain + '_ARCHIVAL_RPC')
+  if (val) return val.split(',')
   return []
 }
 
@@ -149,8 +158,8 @@ export function getChainRPCs(chain: string, defaultList: string[] = []): string 
 }
 
 export function getWhitelistedRPCs(chain: string): string[] {
-  const key = chain + '_WHITELISTED_RPC'
-  if (getEnvValue(key)) return getEnvValue(key)!.split(',')
+  const val = getEnvValue(chain + '_WHITELISTED_RPC')
+  if (val) return val.split(',')
   return []
 }
 
