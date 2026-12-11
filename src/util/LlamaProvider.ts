@@ -163,16 +163,37 @@ export class LlamaProvider extends FallbackProvider {
     //   (runners as any) = hostString.split(',').map(host => ({ url: host  }))
     // }
 
+    // httpRPC.getLogs rewrites params[0].fromBlock/toBlock to hex in place; restore
+    // the caller's values before each attempt so a retry never sends 0x0x.. (also
+    // fixes the pre-existing error-retry path, which reused the mutated object)
+    const isGetLogs = method === 'getLogs'
+    const originalFilter = isGetLogs ? { fromBlock: params[0]?.fromBlock, toBlock: params[0]?.toBlock } : null
+    // A pruned node can answer eth_getLogs for an old range with [] and no error
+    // (spec: pruned history should error, EIP-4444). An empty getLogs result is
+    // therefore suspect, not yet a fact: ask the next runner before accepting it.
+    // A second empty confirms [] (never throw on empty: zero-log ranges are real),
+    // and non-empty from any runner wins. If every remaining runner throws after
+    // an empty answer, the empty result still beats a total failure.
+    let emptyGetLogsResult: any = undefined
+    let sawEmptyGetLogs = false
     for (const runner of runners) {
       try {
         recordMethod(method, this.chainName) // per attempt: call stats count requests, not successes
+        if (isGetLogs && params[0]) {
+          params[0].fromBlock = originalFilter!.fromBlock
+          params[0].toBlock = originalFilter!.toBlock
+        }
         const result = await (httpRPC as any)[method](runner.url, params)
-        return result
+        if (!isGetLogs || !Array.isArray(result) || result.length !== 0) return result
+        if (sawEmptyGetLogs) return result // second runner confirms the empty range
+        sawEmptyGetLogs = true
+        emptyGetLogsResult = result
       } catch (e: any) {
         // console.log('failed', runner.url, (e as any).message)
         errors.push({ host: runner.url, error: (e?.message ?? e) })
       }
     }
+    if (sawEmptyGetLogs) return emptyGetLogsResult
 
     throw { llamaRPCError: true, errors, method, }
   }
