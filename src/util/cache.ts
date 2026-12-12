@@ -169,8 +169,13 @@ export async function writeCache(file: string, data: any, options: WriteCacheOpt
       file = `${file}-uncompressed`
 
     const filePath = getFilePath(file)
-    await createSubPath(path.dirname(filePath))
-    await fs.writeFile(filePath, fileData)
+    try {
+      await createSubPath(path.dirname(filePath))
+      await fs.writeFile(filePath, fileData)
+    } catch (localErr) {
+      if (options.skipR2CacheWrite) throw localErr
+      debugLog('Local cache write failed, continuing with R2 upload:', localErr)
+    }
     if (!options.skipR2CacheWrite) {
       await storeR2JSONString(currentVersion + '/' + file, fileData, { private: options.private })
     }
