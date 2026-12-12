@@ -276,7 +276,7 @@ function validateCurrentBlock(block: Block, chain: Chain = 'ethereum') {
 
 type LookupBlockOptionalParams = {
   chain?: Chain | "kava" | "algorand",
-  allowedTimeRange?: number,
+  allowedTimeRange?: number, // 0: the local search returns the last block at or before the timestamp
   acceptableBlockImprecision?: number,
 }
 
@@ -392,6 +392,8 @@ async function _lookupBlock(
 ): Promise<Block> {
   const { allowedTimeRange = 5 * 60, acceptableBlockImprecision = 10 } = extraParams ?? {};
   const chain = extraParams?.chain ?? "ethereum"
+  // allowedTimeRange 0 asks for the last block at or before the timestamp, the same block whatever was looked up before
+  const exact = allowedTimeRange === 0
   let time = Date.now()
 
   if (chain === 'waves') {
@@ -420,9 +422,16 @@ async function _lookupBlock(
 
     // anchor on the chain head unless the cache already has a block after the timestamp
     if (!highBlock || earliestAvailableBlockRange[chain]) {
-      const head = await getLatestBlock(chain)
+      let head = await getLatestBlock(chain)
+      if (exact && head.timestamp <= timestamp) {
+        delete currentChainBlockCache[chain] // the cached head can be a minute old
+        head = await getLatestBlock(chain)
+      }
       // Short-circuit in case we are trying to get the current block, or the rpc head lags behind the requested time
-      if (Math.abs(head.timestamp - timestamp) < 60 * 5 || head.timestamp <= timestamp)
+      const headDistance = head.timestamp - timestamp
+      if (exact && headDistance <= 0)
+        throw new Error(`Head ${head.number} (${new Date(head.timestamp * 1000).toISOString()}) of ${chain} is not after the requested timestamp ${timestamp}, a later block can still be at or before it`)
+      if (headDistance <= 0 || (headDistance < 60 * 5 && headDistance <= allowedTimeRange))
         return { block: head.number, number: head.number, timestamp: head.timestamp }
       floor = getFloorBlock(head)
       if (!highBlock || head.number < highBlock.number) updateBounds(head, false)
@@ -460,25 +469,31 @@ async function _lookupBlock(
       blocks.forEach(block => updateBounds(block))
     }
 
+    if (exact && !isPreciseEnough()) {
+      if (!lowBlock && highBlock!.number <= floor) throw beforeHistoryError()
+      throw new Error(`Could not find the last block at or before ${timestamp} of ${chain}`)
+    }
+    const block = exact ? lowBlock! : bestBlock!
+
     if (calls > 2 && ENV_CONSTANTS.GET_BLOCK_STATS)
-      debugLog(`chain: ${chain} block: ${bestBlock!.number} #calls: ${calls} imprecision: ${Number(getImprecision(bestBlock!) / 60).toFixed(2)} (min) Time Taken: ${Number((Date.now() - time) / 1000).toFixed(2)} (in sec)`)
+      debugLog(`chain: ${chain} block: ${block.number} #calls: ${calls} imprecision: ${Number(getImprecision(block) / 60).toFixed(2)} (min) Time Taken: ${Number((Date.now() - time) / 1000).toFixed(2)} (in sec)`)
 
     if (
-      getImprecision(bestBlock!) > 3600
+      getImprecision(block) > 3600
       && chain !== "bsc" // this check is there because bsc halted the chain for few days
       && !shouldSkipBlockValidation(chain)
     ) {
       if (!lowBlock && highBlock!.number <= floor)
-        throw new Error(`Requested timestamp ${timestamp} (${new Date(timestamp * 1000).toISOString()}) is before the earliest available block ${highBlock!.number} (${new Date(highBlock!.timestamp * 1000).toISOString()}) of ${chain}`)
+        throw beforeHistoryError()
       throw new Error(
         "Block selected is more than 1 hour away from the requested timestamp"
       );
     }
 
     return {
-      number: bestBlock!.number,
-      block: bestBlock!.number,
-      timestamp: bestBlock!.timestamp
+      number: block.number,
+      block: block.number,
+      timestamp: block.timestamp
     };
 
   } catch (e) {
@@ -494,11 +509,17 @@ async function _lookupBlock(
     return floor
   }
 
+  function beforeHistoryError() {
+    return new Error(`Requested timestamp ${timestamp} (${new Date(timestamp * 1000).toISOString()}) is before the earliest available block ${highBlock!.number} (${new Date(highBlock!.timestamp * 1000).toISOString()}) of ${chain}`)
+  }
+
   function getImprecision(block: TimestampBlock) {
     return Math.abs(block.timestamp - timestamp)
   }
 
   function isPreciseEnough() {
+    // blocks after one that matches the timestamp can share it, so an exact lookup ends only on adjacent bounds
+    if (exact) return !!lowBlock && !!highBlock && highBlock.number - lowBlock.number <= 1
     if (bestBlock && getImprecision(bestBlock) <= allowedTimeRange) return true
     return !!lowBlock && !!highBlock && highBlock.number - lowBlock.number <= acceptableBlockImprecision
   }
@@ -528,7 +549,10 @@ async function _lookupBlock(
     let high: TimestampBlock | undefined
     for (const key in cache) {
       const entry = cache[key]
-      if (entry.timestamp < timestamp) {
+      if (exact && entry.timestamp <= timestamp) {
+        // a cached exact answer and the block after it close the bracket, so a repeated lookup needs no call
+        if (!low || entry.number > low.number) low = entry
+      } else if (entry.timestamp < timestamp) {
         if (!low || entry.timestamp > low.timestamp) low = entry
       } else if (entry.timestamp > timestamp) {
         if (!high || entry.timestamp < high.timestamp) high = entry
