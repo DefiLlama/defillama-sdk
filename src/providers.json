@@ -826,5 +826,11 @@
     ],
     "chainId": 33303,
     "explorer": "https://scan.qomx.io"
+  },  
+  "somnia_tokyo": {
+    "rpc": [
+      "https://api.tokyo.infra.mainnet.somnia.network"
+    ],
+    "chainId": 50321
   }
 }

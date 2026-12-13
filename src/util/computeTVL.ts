@@ -104,9 +104,7 @@ function getPriceCache(timestamp?: number) {
 
 
 export function getUnique(addresses: string[]): string[] {
-  const set = {} as { [address: string]: boolean }
-  addresses.forEach(i => set[i] = true)
-  return Object.keys(set)
+  return Array.from(new Set(addresses))
 }
 
 function isNearlyNow(timestamp?: number) {

@@ -39,6 +39,11 @@ function getOptions({ optionsOrLabel = {}, options = {} }: { optionsOrLabel?: Ba
   }
 }
 
+function hasEntries(obj: Record<string, any>): boolean {
+  for (const _ in obj) return true
+  return false
+}
+
 // Duck-type check that also works across module boundaries (when the same package
 // is loaded from two different node_modules copies, `instanceof Balances` returns false).
 function isLlamaBalancesObject(o: any): boolean {
@@ -299,18 +304,20 @@ export class Balances {
     }
 
     if (this.hasBreakdownBalances()) {
-      for (const [label, breakdown] of Object.entries(this.getBreakdownBalances())) {
-        const breakdownUSD = await breakdown.getUSDValue();
-        (response as any).labelBreakdown[label] = breakdownUSD
-      }
+      const entries = Object.entries(this.getBreakdownBalances())
+      const values = await Promise.all(entries.map(([, breakdown]) => breakdown.getUSDValue()))
+      entries.forEach(([label], idx) => {
+        (response as any).labelBreakdown[label] = values[idx]
+      })
     }
 
     if (this.hasTaggedBalances()) {
       (response as any).tagBreakdown = {}
-      for (const [tag, taggedBalance] of Object.entries(this.getTaggedBalances())) {
-        const taggedUSD = await taggedBalance.getUSDValue();
-        (response as any).tagBreakdown[tag] = taggedUSD
-      }
+      const entries = Object.entries(this.getTaggedBalances())
+      const values = await Promise.all(entries.map(([, taggedBalance]) => taggedBalance.getUSDValue()))
+      entries.forEach(([tag], idx) => {
+        (response as any).tagBreakdown[tag] = values[idx]
+      })
     }
 
 
@@ -430,15 +437,21 @@ export class Balances {
   }
 
   hasBreakdownBalances() {
-    return Object.keys(this._breakdownBalances).length > 0 && Object.values(this._breakdownBalances).some(b => !b.isEmpty())
+    for (const key in this._breakdownBalances) {
+      if (!this._breakdownBalances[key].isEmpty()) return true
+    }
+    return false
   }
 
   hasTaggedBalances() {
-    return Object.keys(this._taggedBalances).length > 0 && Object.values(this._taggedBalances).some(b => !b.isEmpty())
+    for (const key in this._taggedBalances) {
+      if (!this._taggedBalances[key].isEmpty()) return true
+    }
+    return false
   }
 
   isEmpty() {
-    return Object.keys(this._balances).length === 0 && Object.keys(this._usdBalances).length === 0
+    return !hasEntries(this._balances) && !hasEntries(this._usdBalances)
   }
 
   getBreakdownBalances() {

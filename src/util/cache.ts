@@ -6,16 +6,27 @@ import { getEnvCacheFolder } from "./env";
 import { fetchJson, formError, getHash, postJson } from "./common";
 
 const brotliOptions = {
-  [constants.BROTLI_PARAM_MODE]: constants.BROTLI_MODE_TEXT,
-  [constants.BROTLI_PARAM_QUALITY]: constants.BROTLI_MAX_QUALITY,
+  params: {
+    [constants.BROTLI_PARAM_MODE]: constants.BROTLI_MODE_TEXT,
+    [constants.BROTLI_PARAM_QUALITY]: 6,
+  }
 }
 
+const brotliCompressAsync = promisify(brotliCompress)
+const brotliDecompressAsync = promisify(brotliDecompress)
+
 function zipAsync(data: string) {
-  return promisify(brotliCompress)(data, brotliOptions)
+  return brotliCompressAsync(data, brotliOptions)
 }
 
 function unzipAsync(data: Buffer) {
-  return promisify(brotliDecompress)(data as any, brotliOptions).then(r => r.toString())
+  return brotliDecompressAsync(data as any).then(r => r.toString())
+}
+
+function isEmptyObject(obj: any): boolean {
+  if (!obj || typeof obj !== 'object') return false
+  for (const _ in obj) return false
+  return true
 }
 
 const _fs = require('fs');
@@ -38,15 +49,13 @@ function getFilePath(file: string) {
 }
 
 async function createSubPath(folderPath: string) {
-  const datRoot = getCacheRootFolder();
-  folderPath = folderPath.replace(datRoot, '')
   if (foldersCreated[folderPath]) return;
   try {
-    await fs.mkdir(path.join(datRoot, folderPath), { recursive: true });
+    await fs.mkdir(folderPath, { recursive: true });
+    foldersCreated[folderPath] = true;
   } catch (error) {
     // sdk.log('Error creating folder path:', error)
   }
-  foldersCreated[folderPath] = true;
 }
 
 const ONE_DAY_IN_MS = 1000 * 60 * 60 * 24
@@ -66,8 +75,9 @@ export async function readCache(file: string, options: ReadCacheOptions = {}): P
 
 
   async function readFile() {
+    if (options.readFromR2Cache) return readDataFromR2(new Error('Read from R2 cache'))
     try {
-      const data = await readDataFromLocal(options.readFromR2Cache ?? false)
+      const data = await readDataFromLocal()
       return data
     } catch (error) {
       // debugLog('Error reading cache:', error)
@@ -75,14 +85,13 @@ export async function readCache(file: string, options: ReadCacheOptions = {}): P
     }
   }
 
-  async function readDataFromLocal(readFromR2Cache: boolean) {
+  async function readDataFromLocal() {
     const filePath = getFilePath(file)
     if (options.checkIfRecent) {
       const stats = await fs.stat(filePath)
       if (Date.now() - stats.mtimeMs > ONE_DAY_IN_MS)
         throw new Error('File too old, read from R2 instead')
     }
-    if (readFromR2Cache) throw new Error('Read from R2 cache')
 
     const data = await fs.readFile(filePath)
     return data
@@ -98,16 +107,18 @@ export async function readCache(file: string, options: ReadCacheOptions = {}): P
 
       if (!r2Data) throw new Error('Empty R2 cache: ' + file)
 
+      // decode base64 to raw brotli bytes before local backfill so subsequent local reads skip base64 fallback
+      const localData = (!options.skipCompression && typeof r2Data === 'string') ? Buffer.from(r2Data, 'base64') : r2Data
       // `file` already carries the `-uncompressed` suffix (added above), so omit skipCompression here to avoid writeCache appending it again
       // a failed local backfill must not fail the read, so throwErrorOnFail is not passed on
-      await writeCache(file, r2Data, { alreadyCompressed: true, skipR2CacheWrite: true })
-      return r2Data
+      await writeCache(file, localData, { alreadyCompressed: true, skipR2CacheWrite: true })
+      return localData
     } catch (error) {
 
       if (options.readFromR2Cache) {
         // if we were forced to read from R2 cache, try reading from local cache if R2 fails
         try {
-           const data = await readDataFromLocal(false)
+           const data = await readDataFromLocal()
            return data
         } catch (_e) {}
       }
@@ -138,14 +149,21 @@ interface ReadCacheOptions {
 export async function writeCache(file: string, data: any, options: WriteCacheOptions = {}): Promise<string | undefined> {
 
   try {
-    const fileData = options.alreadyCompressed ? data : await compressCache(data, options)
-
-    if (!data || (typeof data === 'string' && data.length < 20) || fileData.length < 20) {
+    if (!data || (typeof data === 'string' && data.length < 20)) {
       if (options.throwErrorOnFail) throw new Error('Data too small to cache: ' + file)
       debugLog('Data too small to cache: ', file);
       return;
     }
-    if (!options.skipCompression && isSameData(data, await readCache(file, { skipR2Cache: true, skipCompression: options.skipCompression, }))) return;
+
+    if (!options.alreadyCompressed && !options.skipCompression && isSameData(data, await readCache(file, { skipR2Cache: true }))) return;
+
+    const fileData = options.alreadyCompressed ? data : await compressCache(data, options)
+
+    if (fileData.length < 20) {
+      if (options.throwErrorOnFail) throw new Error('Data too small to cache: ' + file)
+      debugLog('Data too small to cache: ', file);
+      return;
+    }
 
     if (options.skipCompression)
       file = `${file}-uncompressed`
@@ -160,29 +178,27 @@ export async function writeCache(file: string, data: any, options: WriteCacheOpt
     return fileData
   } catch (error) {
     if (options.throwErrorOnFail) throw error
-    if (typeof data === 'object' && data !== null && Object.keys(data).length === 0) return;
+    if (isEmptyObject(data)) return;
 
     debugLog('Error writing cache:', error)
   }
 }
 
 export async function parseCache(dataString: string | Buffer, options: ReadCacheOptions = {}) {
-  let dataBuffer: Buffer
-  if (typeof dataString === 'string') dataBuffer = Buffer.from(dataString, 'base64')
-  else {
-    dataBuffer = dataString as Buffer
-    dataString = dataBuffer.toString('utf8')
+  if (options.skipCompression) {
+    const str = typeof dataString === 'string' ? dataString : dataString.toString('utf8')
+    return JSON.parse(str).llamaWrapped
   }
-  let decompressed: any
 
-  let _unzipAsync = (str: Buffer) => options.skipCompression ? dataString : unzipAsync(str)  // if skipCompression is true, we don't decompress the data
-
-  try {
-    decompressed = await _unzipAsync(dataBuffer! ?? dataString)
-  } catch (e) {
-    // dataString = dataString.toString('utf8')
-    const convertedDataString = Buffer.from(dataString, 'base64')
-    decompressed = await _unzipAsync(convertedDataString)
+  let decompressed: string
+  if (typeof dataString === 'string') {
+    decompressed = await unzipAsync(Buffer.from(dataString, 'base64'))
+  } else {
+    try {
+      decompressed = await unzipAsync(dataString)
+    } catch (e) {
+      decompressed = await unzipAsync(Buffer.from(dataString.toString('utf8'), 'base64'))
+    }
   }
   return JSON.parse(decompressed).llamaWrapped
 }
@@ -213,7 +229,7 @@ export function getTempLocalCache({ file, defaultData = {}, clearAfter = ONE_WEE
   try {
     const data = _fs.readFileSync(filePath)
     fileData = JSON.parse(data.toString())
-    if (now - fileData.created > clearAfter)
+    if ((now - fileData.created) * 1e3 > clearAfter)
       fileData = emptyFile // clear cache
   } catch (error) { }
 
@@ -244,21 +260,10 @@ export function getTempLocalCache({ file, defaultData = {}, clearAfter = ONE_WEE
 
     try {
       // debugLog('Saving cache to file:', filePath)
-      removePromisesAndFunctions(fileData)
-      _fs.writeFileSync(filePath, JSON.stringify(fileData))
+      _fs.writeFileSync(filePath, JSON.stringify(fileData, (_key, value) => value instanceof Promise ? undefined : value))
     } catch (error) {
       try { debugLog('Error saving cache:', error?.toString()) }
       catch (error) { }
-    }
-  }
-
-  function removePromisesAndFunctions(data: any) {
-    if (typeof data === 'object') {
-      for (const key in data) {
-        if (typeof data[key] === 'function') delete data[key]
-        if (data[key] instanceof Promise) delete data[key]
-        else removePromisesAndFunctions(data[key])
-      }
     }
   }
 }
@@ -275,7 +280,7 @@ export async function readExpiringJsonCache(file: string): Promise<any> {
   const options: ReadCacheOptions = { readFromR2Cache: false, skipR2Cache: true, skipCompression: true }
   file = 'expiring/' + file
   const data = await readCache(file, options)
-  if (!data || Object.keys(data).length === 0) return null
+  if (!data || isEmptyObject(data)) return null
   if (data.expiryTimestamp < (Date.now() / 1e3)) {
     await deleteCache(`${file}-uncompressed`)
     return null
@@ -335,7 +340,7 @@ export async function cachedFetch({
       const stats = await fs.stat(filePath)
       if (Date.now() - stats.mtimeMs < cacheMaxAge) {
         const cachedData = await readCache(fileKey, readCacheOptions)
-        if (cachedData && Object.keys(cachedData).length > 0) return cachedData
+        if (cachedData && !isEmptyObject(cachedData)) return cachedData
       }
     } catch (error) {
       // cache miss or stat error, proceed to fetch

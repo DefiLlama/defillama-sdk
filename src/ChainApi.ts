@@ -66,6 +66,7 @@ export class ChainApi {
   storedKey?: string;
   stats: DebugStats;
   api: ChainApi
+  private _blockPromise?: Promise<number>;
 
   constructor(params: {
     block?: Block;
@@ -165,10 +166,19 @@ export class ChainApi {
   }
 
   async getBlock(): Promise<number> {
-    if (!this.block) this.addStat('getBlock')
-
-    if (!this.block) this.block = await getBlockNumber(this.chain as Chain, this.timestamp)
-    return this.block as number
+    if (this.block) return this.block as number
+    if (!this._blockPromise) {
+      this.addStat('getBlock')
+      this._blockPromise = getBlockNumber(this.chain as Chain, this.timestamp)
+        .then((block) => {
+          this.block = block
+          return block
+        })
+        .finally(() => {
+          this._blockPromise = undefined
+        })
+    }
+    return this._blockPromise
   }
 
   log(...args: any) {
@@ -246,8 +256,10 @@ export class ChainApi {
     if (typeof tokenAbi === 'string' && (!tokenAbi.includes(':') && !tokenAbi.includes('('))) tokenAbi = `address:${tokenAbi}`
     if (typeof balanceAbi === 'string' && (!balanceAbi.includes(':') && !balanceAbi.includes('('))) balanceAbi = `uint256:${balanceAbi}`
 
-    const tokens = await this.multiCall({ calls, abi: tokenAbi, permitFailure })
-    const balances = await this.multiCall({ calls: calls ?? balanceCalls, abi: balanceAbi, permitFailure })
+    const [tokens, balances] = await Promise.all([
+      this.multiCall({ calls, abi: tokenAbi, permitFailure }),
+      this.multiCall({ calls: calls ?? balanceCalls, abi: balanceAbi, permitFailure }),
+    ])
     if (!permitFailure) this.addTokens(tokens, balances)
     else
       tokens.forEach((i: any, j: number) => {
@@ -289,10 +301,10 @@ export class ChainApi {
     if (skipDuplicates)
       tokensAndOwners = getUniqueTokensAndOwners(tokensAndOwners, this.chain as string) as any
     blacklistedOwners.push(nullAddress)  // skip nullAddress owners
-    blacklistedOwners = getUniqueAddresses(blacklistedOwners, this.chain as string)
-    blacklistedTokens = getUniqueAddresses(blacklistedTokens, this.chain as string)
+    const blacklistedOwnerSet = new Set(getUniqueAddresses(blacklistedOwners, this.chain as string))
+    const blacklistedTokenSet = new Set(getUniqueAddresses(blacklistedTokens, this.chain as string))
 
-    tokensAndOwners = tokensAndOwners.filter(i => !blacklistedTokens.includes(i[0]) && !blacklistedOwners.includes(i[1]))
+    tokensAndOwners = tokensAndOwners.filter(i => !blacklistedTokenSet.has(i[0]) && !blacklistedOwnerSet.has(i[1]))
 
     // only when summing: plain balance lookups expect the alias's own (ERC-20 decimals) value back
     const nativeAlias = nativeTokenAliases[this.chain as string]
@@ -317,11 +329,16 @@ export class ChainApi {
 
     this.addStat('sumTokens', erc20TokensAndOwners.length + ethBalOwners.length, true)
 
-    const bals = await this.multiCall({
-      calls: erc20TokensAndOwners.map(([token, owner]: any) => ({ target: token, params: [owner] })),
-      abi: 'erc20:balanceOf',
-      permitFailure,
-    })
+    const [bals, ethRes] = await Promise.all([
+      this.multiCall({
+        calls: erc20TokensAndOwners.map(([token, owner]: any) => ({ target: token, params: [owner] })),
+        abi: 'erc20:balanceOf',
+        permitFailure,
+      }),
+      ethBalOwners.length
+        ? getBalances({ chain: this.chain as string, targets: ethBalOwners, block: this.block as number, permitFailure })
+        : Promise.resolve(null),
+    ])
     bals.forEach((i: any, j: number) => {
       if (!i) i = '0'
       const token = erc20TokensAndOwners[j][0]
@@ -329,10 +346,10 @@ export class ChainApi {
       tokenBalances[responseIndex] = [token, i]
     })
 
-    if (ethBalOwners.length) {
-      let ethBals: string[] = (await getBalances({ chain: this.chain as string, targets: ethBalOwners, block: this.block as number, permitFailure })).output.map((i: any) => i.balance)
-
-      ethBals.map((i, idx) => tokenBalances[ethBalanceResponseIndex[idx]] = [nullAddress, i])
+    if (ethRes) {
+      ethRes.output.forEach((i: any, idx: number) => {
+        tokenBalances[ethBalanceResponseIndex[idx]] = [nullAddress, i.balance]
+      })
     }
 
     if (!withTokenData) return tokenBalances.map(i => i[1])

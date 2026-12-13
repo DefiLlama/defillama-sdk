@@ -38,7 +38,7 @@ export const DEFAULT_ENDPOINTS: Record<string, string> = {
   polymesh: 'https://mainnet-rpc.polymesh.network',
   astar: 'https://astar.api.onfinality.io/public,https://rpc.astar.network,https://astar-rpc.dwellir.com',
   sora: 'https://mof2.sora.org',
-  hydration: 'https://rpc.hydradx.cloud',
+  hydration: 'https://hydration-rpc.n.dwellir.com,https://rpc.sin.hydration.cloud',
 }
 
 const DEFAULT_CONCURRENCY = 10

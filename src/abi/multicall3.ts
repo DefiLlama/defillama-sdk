@@ -252,8 +252,38 @@ const DEPLOYMENT_BLOCK = {
   map: 23863506,
   neox: 6719042,
   europa: 1,
+  rise: 1,
+  zero: 71251,
 } as {
   [key: string | Chain]: number
+}
+
+const LOWER_EVM_ADDRESS_RE = /^0x[0-9a-f]{40}$/
+const TRY_AGGREGATE_ABI = 'function tryAggregate(bool requireSuccess, tuple(address target, bytes callData)[] calls) payable returns (tuple(bool success, bytes returnData)[] returnData)'
+const objInterfaceCache = new WeakMap<object, { contractInterface: ethers.Interface, fd: ethers.FunctionFragment }>()
+const strInterfaceCache = new Map<string, { contractInterface: ethers.Interface, fd: ethers.FunctionFragment }>()
+
+function getCachedMulticallInterface(functionABI: any) {
+  if (typeof functionABI === 'string') {
+    let cached = strInterfaceCache.get(functionABI)
+    if (!cached) {
+      const contractInterface = new ethers.Interface([functionABI])
+      cached = { contractInterface, fd: contractInterface.fragments[0] as ethers.FunctionFragment }
+      strInterfaceCache.set(functionABI, cached)
+    }
+    return cached
+  }
+  if (functionABI && typeof functionABI === 'object') {
+    let cached = objInterfaceCache.get(functionABI)
+    if (!cached) {
+      const contractInterface = new ethers.Interface([functionABI])
+      cached = { contractInterface, fd: contractInterface.fragments[0] as ethers.FunctionFragment }
+      objInterfaceCache.set(functionABI, cached)
+    }
+    return cached
+  }
+  const contractInterface = new ethers.Interface([functionABI])
+  return { contractInterface, fd: contractInterface.fragments[0] as ethers.FunctionFragment }
 }
 
 export default async function makeMultiCall(
@@ -272,8 +302,7 @@ export default async function makeMultiCall(
   if (!isMulticallV3Supported(chain, block)) return makeMultiCallV2(functionABI, calls, chain, block)
 
 
-  const contractInterface = new ethers.Interface([functionABI])
-  let fd = contractInterface.fragments[0] as ethers.FunctionFragment
+  const { contractInterface, fd } = getCachedMulticallInterface(functionABI)
   const failedEncodingIndexes: number[] = []
   const goodEncodingIndexes: number[] = []
   const goodCalls: any = []
@@ -285,7 +314,7 @@ export default async function makeMultiCall(
       let contract = call.contract
       if (contract?.startsWith('0x')) {
         contract = contract.toLowerCase() // lowercase so a bad EIP-55 checksum does not reject the call - single `call` passes the target as-is to eth_call, so multiCall should accept the same input
-        const _isValidAddress = ethers.getAddress(contract); // Validates the address
+        if (!LOWER_EVM_ADDRESS_RE.test(contract)) throw new Error('Invalid address: ' + contract)
       }
 
       goodCalls.push(call)
@@ -348,7 +377,7 @@ export default async function makeMultiCall(
 
   async function _call() {
     const multicallAddress = getMulticallAddress(chain, block) as string
-    const { output: returnData } = await call({ chain, block, target: multicallAddress, abi: 'function tryAggregate(bool requireSuccess, tuple(address target, bytes callData)[] calls) payable returns (tuple(bool success, bytes returnData)[] returnData)', params: [false, contractCalls.map((call: any) => [call.to, call.data])] })
+    const { output: returnData } = await call({ chain, block, target: multicallAddress, abi: TRY_AGGREGATE_ABI, params: [false, contractCalls.map((call: any) => [call.to, call.data])] })
     returnValues = returnData;
   }
 }

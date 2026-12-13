@@ -61,32 +61,32 @@ export async function multiCall(params: MulticallOptions): Promise<any[]> {
 
     if (!abis || abis.length === 0) throw new Error('No alternate ABIs provided!')
 
-    const outputs = []
-    for (let i = 0; i < abis.length; i++) {
-      const res = await multiCall({ ...restParams, abi: abis[i], permitFailure: true, withMetadata: true, excludeFailed: false, })
-      outputs.push(res)
-    }
-
+    const totalCalls = restParams.calls.length
     let finalOutput: {
       success: boolean;
       output?: any;
       error?: any;
-    }[] | any
+    }[] = new Array(totalCalls)
+
+    let pendingIndices: number[] = new Array(totalCalls)
+    for (let i = 0; i < totalCalls; i++) pendingIndices[i] = i
+
+    for (let i = 0; i < abis.length && pendingIndices.length > 0; i++) {
+      const pendingCalls = (pendingIndices.length === totalCalls
+        ? restParams.calls
+        : pendingIndices.map(idx => restParams.calls[idx])) as MulticallOptions['calls']
+      const res = await multiCall({ ...restParams, calls: pendingCalls, abi: abis[i], permitFailure: true, withMetadata: true, excludeFailed: false, })
+      const nextPending: number[] = []
+      for (let j = 0; j < pendingIndices.length; j++) {
+        const idx = pendingIndices[j]
+        const callRes = res[j]
+        finalOutput[idx] = callRes
+        if (!callRes?.success) nextPending.push(idx)
+      }
+      pendingIndices = nextPending
+    }
 
     const permitFailure = params.permitFailure || params.excludeFailed
-
-    outputs.forEach((res) => {
-      if (!finalOutput) { // First iteration
-        finalOutput = res
-        return;
-      }
-
-      res.forEach((callRes: any, idx: number) => {
-        if (finalOutput[idx]?.success) return;  // Already succeeded with an earlier ABI
-
-        finalOutput[idx] = callRes
-      })
-    })
 
     if (!permitFailure)
       finalOutput.forEach((data: any) => {

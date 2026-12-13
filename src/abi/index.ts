@@ -14,46 +14,65 @@ import { getDefaultChunkSize } from "../util/env";
 const nullAddress = '0x0000000000000000000000000000000000000000'
 
 // https://docs.soliditylang.org/en/latest/abi-spec.html
-const knownTypes = [
+const knownTypes = new Set([
   'string', 'address', 'bool', 'bytes32',
   'int', 'int8', 'int16', 'int24', 'int32', 'int64', 'int96', 'int128', 'int256',
   'uint', 'uint8', 'uint16', 'uint24', 'uint32', 'uint64', 'uint96', 'uint128', 'uint256',
-];
+]);
 
-([...knownTypes]).forEach(i => knownTypes.push(i + '[]')) // support array type for all known types
+for (const t of Array.from(knownTypes)) knownTypes.add(t + '[]') // support array type for all known types
 
+const resolvedAbiCache = new Map<string, any>()
+const interfaceCache = new WeakMap<object, { contractInterface: ethers.Interface, functionABI: ethers.FunctionFragment }>()
+
+function getCachedInterface(abi: any) {
+  let cached = interfaceCache.get(abi)
+  if (!cached) {
+    const contractInterface = new ethers.Interface([abi])
+    const functionABI = contractInterface.fragments[0] as ethers.FunctionFragment
+    cached = { contractInterface, functionABI }
+    interfaceCache.set(abi, cached)
+  }
+  return cached
+}
 
 function resolveABI(providedAbi: string | any) {
   if (!providedAbi) throw new Error('Missing ABI parameter!')
-  let abi = providedAbi;
-  if (typeof abi === "string") {
+  if (typeof providedAbi === "string") {
+    const cached = resolvedAbiCache.get(providedAbi)
+    if (cached) return cached
+
+    let resolved: any
     const [outputType, name] = providedAbi.split(':')
-    if (!knownTypes.includes(outputType) || !name) {
+    if (!knownTypes.has(outputType) || !name) {
       const contractInterface = new ethers.Interface([providedAbi])
       const jsonAbi = contractInterface.formatJson()
-      return JSON.parse(jsonAbi as string)[0]
+      resolved = JSON.parse(jsonAbi as string)[0]
+    } else {
+      resolved = {
+        constant: true,
+        inputs: [],
+        name,
+        outputs: [
+          {
+            internalType: outputType,
+            name: "",
+            type: outputType,
+          },
+        ],
+        payable: false,
+        stateMutability: "view",
+        type: "function",
+      }
     }
-
-    abi = {
-      constant: true,
-      inputs: [],
-      name,
-      outputs: [
-        {
-          internalType: outputType,
-          name: "",
-          type: outputType,
-        },
-      ],
-      payable: false,
-      stateMutability: "view",
-      type: "function",
-    }
+    resolvedAbiCache.set(providedAbi, resolved)
+    return resolved
   }
   // If type is omitted DP's sdk processes it fine but we don't, so we need to add it
+  if (providedAbi.type) return providedAbi
   return {
     type: "function",
-    ...abi,
+    ...providedAbi,
   };
 }
 
@@ -129,8 +148,7 @@ export async function call(params: CallOptions): Promise<any> {
     const callParams = normalizeParams(params.params);
     // if (chain === 'tron') return Tron.call({ ...params, abi, params: callParams })
 
-    const contractInterface = new ethers.Interface([abi]);
-    const functionABI = ethers.FunctionFragment.from(abi);
+    const { contractInterface, functionABI } = getCachedInterface(abi);
     const callData = contractInterface.encodeFunctionData(
       functionABI,
       callParams
@@ -145,7 +163,7 @@ export async function call(params: CallOptions): Promise<any> {
       blockTag: params.block,
     });
     errorParams.result = result
-    const decodedResult = contractInterface.decodeFunctionResult(abi, result);
+    const decodedResult = contractInterface.decodeFunctionResult(functionABI, result);
 
     const output = convertResults(decodedResult, { functionABI, chain });
 
@@ -253,7 +271,7 @@ export async function multiCall(params: MulticallOptions): Promise<any> {
     processor: (calls: any) => makeMultiCallBatch(abi, calls, chain as Chain, params.block, !!params.permitFailure),
   })
 
-  const flatResults = [].concat.apply([], results) as any[]
+  const flatResults = results.flat() as any[]
 
   const failedQueries = flatResults.filter(r => !r.success)
   if (failedQueries.length) {
@@ -286,13 +304,26 @@ export async function multiCall(params: MulticallOptions): Promise<any> {
 // the batch was too heavy for the node (gas cap, cpu limit, timeout) and the rest is halved and retried, halves one
 // after the other. The legacy path splits a failed batch on its own, see multicall.ts
 async function makeMultiCallBatch(abi: any, calls: any[], chain: Chain, block: number | string | undefined, permitFailure: boolean): Promise<any[]> {
-  if (permitFailure && calls.some((call: any) => !isValidTarget(call.contract, chain))) {
-    const validCalls = calls.filter((call: any) => isValidTarget(call.contract, chain))
-    const validResults = validCalls.length ? await makeMultiCallBatch(abi, validCalls, chain, block, false) : []
-    let validIndex = 0
-    return calls.map((call: any) => isValidTarget(call.contract, chain)
-      ? validResults[validIndex++]
-      : { input: { params: call.params, target: call.contract }, success: false, output: null })
+  if (permitFailure) {
+    const validCalls: any[] = []
+    const validIndices: number[] = []
+    let hasInvalid = false
+    for (let i = 0; i < calls.length; i++) {
+      if (isValidTarget(calls[i].contract, chain)) {
+        validCalls.push(calls[i])
+        validIndices.push(i)
+      } else {
+        hasInvalid = true
+      }
+    }
+    if (hasInvalid) {
+      const out = calls.map((call: any) => ({ input: { params: call.params, target: call.contract }, success: false, output: null }))
+      if (validCalls.length) {
+        const validResults = await makeMultiCallBatch(abi, validCalls, chain, block, false)
+        for (let i = 0; i < validIndices.length; i++) out[validIndices[i]] = validResults[i]
+      }
+      return out
+    }
   }
 
   try {

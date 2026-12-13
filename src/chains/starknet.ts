@@ -42,7 +42,6 @@ export const CHAIN = 'starknet'
 
 export const DEFAULT_ENDPOINTS = [
   'https://api.zan.top/public/starknet-mainnet',
-  'https://starknet-mainnet.public.blastapi.io',
 ]
 
 // On-chain Multicall aggregator. Collapses N starknet_call executions into a
