@@ -114,7 +114,9 @@ export async function getLogs(
   /* ----------------------- Split by maxBlockRange ------------------------- */
 
   const blockRange = toBlock - fromBlock;
-  if (maxBlockRange && blockRange > maxBlockRange) {
+  // When caching to cloud for a single target, keep the whole range intact so _getCache() runs once
+  // and only uncached gaps are split by maxBlockRange inside fetchLogs().
+  if (maxBlockRange && blockRange > maxBlockRange && (!cacheInCloud || skipCache || targets?.length)) {
     const results: any[][] = [];
     for (
       let currentFromBlock = fromBlock;
@@ -289,6 +291,15 @@ export async function getLogs(
         debugLog("Error in indexer getLogs", (e as Error).message);
         if (onlyIndexer) throw e;
       }
+    }
+    if (maxBlockRange && (toBlock - fromBlock) > maxBlockRange) {
+      const chunks: EventLog[] = [];
+      for (let cur = fromBlock; cur <= toBlock; cur += maxBlockRange) {
+        const end = Math.min(cur + maxBlockRange - 1, toBlock);
+        const { output } = await getLogsV1({ chain, target: target!, topic: topic as string, keys, topics, fromBlock: cur, toBlock: end });
+        chunks.push(...output);
+      }
+      return chunks;
     }
     const { output } = await getLogsV1({ chain, target: target!, topic: topic as string, keys, topics, fromBlock, toBlock });
     return output;
