@@ -212,7 +212,8 @@ describe('chains.utxo live (public explorers)', () => {
   test('getBalance bitcoincash accepts cashaddr and legacy forms of the genesis address', async () => {
     const cashaddr = await getBalance({ chain: 'bitcoincash', address: BCH_GENESIS_CASHADDR })
     expect(isNumericString(cashaddr)).toBe(true)
-    expect(Number(cashaddr)).toBeGreaterThan(50e8)
+    // BCH indexers exclude the unspendable 50 BCH genesis coinbase reward (~27 BCH in donations remain)
+    expect(Number(cashaddr)).toBeGreaterThan(20e8)
     const legacy = await getBalance({ chain: 'bitcoincash', address: SATOSHI_GENESIS })
     expect(legacy).toBe(cashaddr)
   })
