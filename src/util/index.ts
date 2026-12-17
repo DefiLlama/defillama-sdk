@@ -57,7 +57,7 @@ export async function getLogs(options: GetLogsOptions): Promise<{ output: EventL
       return res
     } catch (e) {
       options.provider = getProvider(options.chain!, false)
-      // if (provider === options.provider) throw e // the provider for archival and non-archival request is the same
+      if (provider === options.provider) throw e // the provider for archival and non-archival request is the same
 
       if (ENV_CONSTANTS.GET_LOGS_DEBUG)
         debugLog(`Error fetching logs for chain ${options.chain} ${formError(e, { chain: options.chain, target: options.target, })}, retrying...`)

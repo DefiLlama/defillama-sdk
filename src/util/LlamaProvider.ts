@@ -1,10 +1,19 @@
 import { AbstractProvider, AddressLike, Block, BlockTag, FallbackProvider, Filter, FilterByBlockHash, JsonRpcProvider, Log, TransactionRequest } from "ethers";
+import http from "http";
+import https from "https";
 import providerList from '../providers.json'
 import { getArchivalRPCs, getChainId, getChainRPCs, getEnvValue, getWhitelistedRPCs, ENV_CONSTANTS } from './env';
 import { debugLog, debugTable } from './debugLog';
 import { Chain } from "../types";
 import axios from "axios";
 import { registerEndpoints, recordMethod } from "./callStats";
+import { CUSTOM_MULTICALL_ADDRESSES, DEPLOYMENT_BLOCK, MULTICALL_V3_ADDRESS } from "../abi/multicall3Config";
+import { tronToEvmAddress } from "./common";
+
+const rpcHttpAgent = new http.Agent({ keepAlive: true, maxSockets: 64, maxFreeSockets: 16 });
+const rpcHttpsAgent = new https.Agent({ keepAlive: true, maxSockets: 64, maxFreeSockets: 16 });
+const RPC_FAILURE_COOLDOWN_MS = 30_000;
+const REVERT_PATTERN = /revert|invalid opcode|out of gas|invalid jump|stack underflow|stack overflow|bad instruction/i;
 
 let buildProviders: any = undefined
 if (process.env['TEST_MODE']) {
@@ -27,13 +36,22 @@ type ProviderConfigMap = {
 const rpcRequestCounter = {} as Record<string, number>
 
 // Multicall3, at this address on most EVM chains: getBlockNumber() returns block.number of the block an eth_call runs in
-const MULTICALL3 = '0xcA11bde05977b3631167028862bE2a173976CA11'
 const GET_BLOCK_NUMBER = '0x42cbb15c'
 const HEAD_TOLERANCE = 10 // blocks the head can move while a probe runs
 const HEAD_CACHE_TTL_MS = 60_000 // expire near-head skip so long-lived processes re-probe as the chain advances
 const MAX_FAILED_PROBES = 3 // an rpc whose probe failed this many times is no longer judged
 
 type BlockTagCheck = { ignoresTag?: boolean, head?: number, headAt?: number, failures: number, probe?: Promise<boolean> }
+
+function shuffleInPlace<T>(arr: T[]): T[] {
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1))
+    const tmp = arr[i]
+    arr[i] = arr[j]
+    arr[j] = tmp
+  }
+  return arr
+}
 
 
 export class LlamaProvider extends FallbackProvider {
@@ -44,6 +62,7 @@ export class LlamaProvider extends FallbackProvider {
   chainName: string
   chainId: number
   blockTagChecks: Record<string, BlockTagCheck> = {} // by rpc url, see _ignoresBlockTag
+  rpcCooldownUntil: Record<string, number> = {} // deprioritize recently failing/429'd rpcs when order is randomized
 
   constructor({
     providers, chainId, chainName, archivalRPCs,
@@ -73,26 +92,36 @@ export class LlamaProvider extends FallbackProvider {
     const outOfSyncLimit = 1000
     const _this = this
     const currentBlocks = {} as Record<string, number>
-    await Promise.all(this.rpcs.map(checkRPCWorks))
-    if (this.archivalRPCs.length) {
-      await Promise.all(this.archivalRPCs.map(checkRPCWorks))
+    const seenUrls = new Set<string>()
+    const toCheck: ProviderWithURL[] = []
+    for (const p of [...this.rpcs, ...this.archivalRPCs]) {
+      if (seenUrls.has(p.url)) continue
+      seenUrls.add(p.url)
+      toCheck.push(p)
     }
+    await Promise.all(toCheck.map(checkRPCWorks))
 
     // we are doing this because I noticed that one of the rpcs can go rouge and return very high block number
-    const medianBlockValue = getMedianBlockValue(Object.values(currentBlocks))
-
+    const blockValues = Object.values(currentBlocks)
+    if (!blockValues.length) return
+    const medianBlockValue = getMedianBlockValue(blockValues)
+    const now = Date.now()
 
     Object.entries(currentBlocks).forEach(([url, block]) => {
       if (medianBlockValue - block > outOfSyncLimit) {
         debugLog(`RPC ${url} is out of sync by ${medianBlockValue - block} blocks`)
-        _this.rpcs = _this.rpcs.filter(i => i.url !== url)
-        _this.archivalRPCs = _this.archivalRPCs.filter(i => i.url !== url)
+        _this._removeProvider(url)
+      } else {
+        // seed head height so _ignoresBlockTag can skip an extra eth_blockNumber call
+        const check = _this.blockTagChecks[url] ??= { failures: 0 }
+        check.head = block
+        check.headAt = now
       }
     })
 
-    async function checkRPCWorks({ url, provider }: ProviderWithURL) {
+    async function checkRPCWorks({ url }: ProviderWithURL) {
       try {
-        const block = await httpRPC.getBlockNumber(url)
+        const block = await httpRPC.getBlockNumber(url, { retries: 0, timeoutEnvKey: 'LLAMA_PROVIDER_RPC_HEALTH_CHECK_TIMEOUT', defaultTimeout: '8000' })
         currentBlocks[url] = block
       } catch (e) {
         if (ENV_CONSTANTS.LOG_LLAMA_PROVIDER_CALLS)
@@ -171,11 +200,24 @@ export class LlamaProvider extends FallbackProvider {
     if (!runners.length) throw new Error('No RPCs available for ' + this.chainName)
     let primaryRunner = runners[0]
     let errors = []
-    runners = runners.slice(1).sort(() => Math.random() - 0.5) // randomize order of runners
     const isArchivalRequest = ['call', 'getBalance'].includes(method) && params[1] !== 'latest'
-    // check if domain name of primaryRunner.url is llama
     const isLlamaRPC = primaryRunner.url.includes('llama')
-    let noPlayingAround = getEnvValue('RPC_NO_PLAYING_AROUND') === 'true' || isLlamaRPC || method === 'getLogs' || isArchivalRequest
+    const explicitOrder = getEnvValue('RPC_NO_PLAYING_AROUND') === 'true'
+    let noPlayingAround = explicitOrder || isLlamaRPC || method === 'getLogs' || isArchivalRequest
+
+    const tail = shuffleInPlace(runners.slice(1))
+    if (!explicitOrder && tail.length > 1) {
+      const now = Date.now()
+      const healthy: ProviderWithURL[] = []
+      const cooling: ProviderWithURL[] = []
+      for (const r of tail) {
+        if ((this.rpcCooldownUntil[r.url] ?? 0) > now) cooling.push(r)
+        else healthy.push(r)
+      }
+      runners = healthy.concat(cooling)
+    } else {
+      runners = tail
+    }
 
     if (noPlayingAround) {
       // if primary runner is llama.fi or alchemy, then try it first
@@ -215,12 +257,20 @@ export class LlamaProvider extends FallbackProvider {
       try {
         recordMethod(method, this.chainName) // per attempt: call stats count requests, not successes
         const result = await (httpRPC as any)[method](runner.url, params)
+        if (this.rpcCooldownUntil[runner.url]) delete this.rpcCooldownUntil[runner.url]
         return result
       } catch (e: any) {
-        // console.log('failed', runner.url, (e as any).message)
         // rpcPost throws the `error` object of the JSON-RPC response as is, everything else (transport, timeout,
         // malformed body) is an Error instance. Used to tell a contract revert from an rpc failure, see isContractRevert
-        errors.push({ host: runner.url, error: (e?.message ?? e), jsonRpcError: !!e && !(e instanceof Error) })
+        const jsonRpcError = !!e && !(e instanceof Error)
+        errors.push({ host: runner.url, error: (e?.message ?? e), jsonRpcError })
+        // A clean EVM contract revert on eth_call will revert identically on other nodes; fail fast instead of burning 6 more RPC calls
+        if (method === 'call' && jsonRpcError && REVERT_PATTERN.test(String(e?.message ?? e))) {
+          break
+        }
+        if (!jsonRpcError) {
+          this.rpcCooldownUntil[runner.url] = Date.now() + RPC_FAILURE_COOLDOWN_MS
+        }
       }
     }
 
@@ -335,14 +385,35 @@ function blockTagNumber(blockTag: any): number | undefined {
   return undefined
 }
 
+function getMulticallProbeAddress(chainName: string, block: number): string | null {
+  const fromEnv = getEnvValue(`${chainName}_RPC_MULTICALL_V3`)
+  if (fromEnv) return fromEnv.startsWith('0x') ? fromEnv : tronToEvmAddress(fromEnv)
+  const deployBlock = DEPLOYMENT_BLOCK[chainName]
+  if (deployBlock !== undefined && block <= deployBlock) return null
+  const addr = CUSTOM_MULTICALL_ADDRESSES[chainName] ?? MULTICALL_V3_ADDRESS
+  return addr.startsWith('0x') ? addr : tronToEvmAddress(addr)
+}
+
 // One probe of `url` at `block`, recorded in `check`. Returns whether the rpc should be tried after the others for the read that asked.
 async function probeBlockTag(url: string, block: number, check: BlockTagCheck, chainName: string): Promise<boolean> {
   try {
-    const multicall = getEnvValue(`${chainName}_RPC_MULTICALL_V3`) || MULTICALL3
+    const multicall = getMulticallProbeAddress(chainName, block)
+    if (!multicall) return false // Multicall3 not yet deployed at this block, nothing to judge by
     const result = await httpRPC.call(url, [{ to: multicall, data: GET_BLOCK_NUMBER }, block])
     if (result === '0x') return check.ignoresTag = false // no Multicall3 at that block, nothing to judge by
     const ranAt = Number(BigInt(result))
-    if (ranAt === block || ranAt === block + 1) return check.ignoresTag = false
+    if (ranAt === block || ranAt === block + 1) {
+      // A tag-ignoring node also returns block or block+1 when the requested block is at head / head-1;
+      // only cache ignoresTag = false once we confirm block is well behind head.
+      let head = (check.head !== undefined && check.head - block > HEAD_TOLERANCE) ? check.head : undefined
+      if (head === undefined) {
+        head = await httpRPC.getBlockNumber(url)
+        check.head = head
+        check.headAt = Date.now()
+      }
+      if (head - block <= HEAD_TOLERANCE) return false
+      return check.ignoresTag = false
+    }
     const head = await httpRPC.getBlockNumber(url)
     if (head - block <= HEAD_TOLERANCE) {
       check.head = head
@@ -371,7 +442,9 @@ function toHex(n: number | string) {
 // provider moving on to the next RPC. Anything that is not a JSON-RPC envelope with a `result` is therefore thrown here.
 async function rpcPost(rpc: string, method: string, params: any[], timeoutEnvKey: string, defaultTimeout: string): Promise<any> {
   const { data } = await axios.post(rpc, { jsonrpc: '2.0', id: 1, params, method }, {
-    timeout: +(getEnvValue(timeoutEnvKey, defaultTimeout) as any)
+    timeout: +(getEnvValue(timeoutEnvKey, defaultTimeout) as any),
+    httpAgent: rpcHttpAgent,
+    httpsAgent: rpcHttpsAgent,
   })
   if (!data || typeof data !== 'object' || Array.isArray(data))
     throw new Error(`${method} on ${rpc}: not a JSON-RPC response: ${String(data).slice(0, 120)}`)
@@ -382,9 +455,9 @@ async function rpcPost(rpc: string, method: string, params: any[], timeoutEnvKey
 }
 
 const httpRPC = {
-  getBlockNumber: async (rpc: string): Promise<number> => {
+  getBlockNumber: async (rpc: string, { retries = 1, timeoutEnvKey = 'LLAMA_PROVIDER_RPC_GET_BLOCKNUMBER_TIMEOUT', defaultTimeout = '30000' }: { retries?: number, timeoutEnvKey?: string, defaultTimeout?: string } = {}): Promise<number> => {
     const getData = async () => {
-      const result = await rpcPost(rpc, 'eth_blockNumber', [], 'LLAMA_PROVIDER_RPC_GET_BLOCKNUMBER_TIMEOUT', '30000')
+      const result = await rpcPost(rpc, 'eth_blockNumber', [], timeoutEnvKey, defaultTimeout)
       const block = parseInt(result)
       if (isNaN(block)) throw new Error(`eth_blockNumber on ${rpc}: bad result ${JSON.stringify(result)}`)
       return block
@@ -392,6 +465,7 @@ const httpRPC = {
     try {
       return await getData()
     } catch (e) {
+      if (retries <= 0) throw e
       // try again
       return await getData()
     }

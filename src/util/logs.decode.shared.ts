@@ -198,6 +198,23 @@ export function buildEthersCompatibleArgs(
   return args;
 }
 
+const MAX_CHECKSUM_CACHE = 10_000;
+const checksumAddressCache = new Map<string, `0x${string}`>();
+
+function getChecksumAddressCached(addressStr: string): `0x${string}` {
+  const cached = checksumAddressCache.get(addressStr);
+  if (cached !== undefined) return cached;
+  let result: `0x${string}`;
+  try {
+    result = ethers.getAddress(addressStr) as `0x${string}`;
+  } catch {
+    result = addressStr.toLowerCase() as `0x${string}`;
+  }
+  if (checksumAddressCache.size >= MAX_CHECKSUM_CACHE) checksumAddressCache.clear();
+  checksumAddressCache.set(addressStr, result);
+  return result;
+}
+
 export function createViemFastPathBatchDecoder(eventAbi: string | any): ((logs: any[]) => Promise<any[]>) | null {
   try {
     // Parse ABI once
@@ -274,13 +291,8 @@ export function createViemFastPathBatchDecoder(eventAbi: string | any): ((logs: 
                     addressStr = value;
                   }
                 }
-                // Use ethers.getAddress to convert to checksum format (like Ethers does)
-                try {
-                  normalizedValue = ethers.getAddress(addressStr) as `0x${string}`;
-                } catch {
-                  // Fallback if getAddress fails
-                  normalizedValue = addressStr.toLowerCase() as `0x${string}`;
-                }
+                // Use ethers.getAddress (cached) to convert to checksum format (like Ethers does)
+                normalizedValue = getChecksumAddressCached(addressStr);
               } else {
                 // For other types, use normal normalization
                 normalizedValue = normalizeValueByType(value, inp.type);

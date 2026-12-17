@@ -179,25 +179,24 @@ export async function getLogs(
     const firstCache = caches[0];
     const lastCache = caches[caches.length - 1];
 
-    for (const c of caches) {
-      const { fromBlock: cStart, toBlock: cEnd } = c.metadata;
+    if (_to < firstCache.metadata.fromBlock || _from > lastCache.metadata.toBlock) {
+      await addLogsToCache(_from, _to);
+    } else {
+      for (const c of caches) {
+        const { fromBlock: cStart, toBlock: cEnd } = c.metadata;
 
-      if (_to < firstCache.metadata.fromBlock || _from > lastCache.metadata.toBlock) {
-        await addLogsToCache(_from, _to);
-        break;
-      }
-
-      if (_from >= cEnd) continue;
-      if (_from <= cStart) {
-        await addLogsToCache(_from, Math.min(_to, cStart - 1));
-      }
-      if (_to <= cEnd) {
+        if (_from >= cEnd) continue;
+        if (_from <= cStart) {
+          await addLogsToCache(_from, Math.min(_to, cStart - 1));
+        }
+        if (_to <= cEnd) {
+          _from = cEnd;
+          break;
+        }
         _from = cEnd;
-        break;
       }
-      _from = cEnd;
+      if (_from < _to) await addLogsToCache(_from, _to);
     }
-    if (_from < _to) await addLogsToCache(_from, _to);
   }
 
   /* ---------------------------- Return result ----------------------------- */

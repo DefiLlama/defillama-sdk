@@ -33,10 +33,10 @@ export function getClient() {
 
 export async function writeLog(index: string, log: {
   [key: string]: any
-}, { id }: { id?: string } = {}) {
+}, { id, undated }: { id?: string, undated?: boolean } = {}) {
   const client = getClient()
   if (!client) return;
-  index = addYearAndMonth(index)
+  if (!undated) index = addYearAndMonth(index)
 
   if (!log.hasOwnProperty('timestamp'))
     log.timestamp = +Date.now()

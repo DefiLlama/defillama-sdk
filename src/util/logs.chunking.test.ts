@@ -124,4 +124,50 @@ describe('range hints', () => {
     expect(getHintedBlockSpan(wrapped)).toBe(10000)
     expect(isRangeTooWideError(wrapped)).toBe(true)
   })
+
+  test('one unrelated rpc error in a pool does not veto range narrowing from another rpc', async () => {
+    const asked: Array<[number, number]> = []
+    const poolProvider: any = {
+      getLogs: async ({ fromBlock, toBlock }: any) => {
+        if (toBlock - fromBlock + 1 > 1000) {
+          const err: any = new Error('all rpcs failed')
+          err.llamaRPCError = true
+          err.errors = [
+            { message: 'rate limit exceeded' },
+            { message: 'Unauthorized: invalid api key' },
+            { message: 'eth_getLogs is limited to 1000 blocks range' },
+          ]
+          throw err
+        }
+        asked.push([fromBlock, toBlock])
+        return []
+      },
+    }
+    await call(poolProvider, 1_000_000, 1_002_500)
+    expect(asked).toHaveLength(3)
+    expect(Math.max(...asked.map(([f, t]) => t - f + 1))).toBeLessThanOrEqual(1000)
+  })
+
+  test('takes the largest block span hint across rpcs in a pool', () => {
+    const poolError = {
+      llamaRPCError: true,
+      errors: [
+        { message: 'eth_getLogs is limited to 1000 blocks range' },
+        { message: 'query exceeds max block range 10000' },
+        { message: 'rate limit exceeded' },
+      ],
+    }
+    expect(isRangeTooWideError(poolError)).toBe(true)
+    expect(getHintedBlockSpan(poolError)).toBe(10000)
+  })
+
+  test.each([
+    'timeout of 30000ms exceeded',
+    'Request failed with status code 413',
+    'Request failed with status code 504',
+    '504 Gateway Timeout',
+    'Payload Too Large',
+  ])('treats %s as a range-too-wide complaint', (msg) => {
+    expect(isRangeTooWideError(new Error(msg))).toBe(true)
+  })
 })

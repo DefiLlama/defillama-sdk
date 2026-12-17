@@ -602,7 +602,7 @@ function buildReadDocs(reads: ReadsSnapshot | undefined, meta: CallStatsMeta): a
     ...flatMeta(meta),
     chain, balances, calls, balanceCount: balances.length, callCount: calls.length,
     ...extra,
-    _docId: crypto.createHash('sha1').update(`${meta.application}|${meta.name}|${chain}`).digest('hex'),
+    _docId: crypto.createHash('sha1').update(`${meta.application}|${meta.type ?? ''}|${meta.adapterType ?? ''}|${meta.name}|${chain}`).digest('hex'),
   })
   if (reads.truncated) return [doc('_all', [], [], { truncated: true, readsMax: getReadsMax() })]
   const byChain = new Map<string, { balances: string[], calls: string[] }>()
@@ -647,7 +647,7 @@ export async function report(stats: CallStats | CallStatsSnapshot, { success, ru
   await Promise.all([
     ...chainDocs.map(doc => writeLog(ES_INDEX, doc)),
     ...hostDocs.map(doc => writeLog(ES_HOST_INDEX, doc)),
-    ...readDocs.map(({ _docId, ...doc }) => writeLog(ES_READS_INDEX, doc, { id: _docId })),
+    ...readDocs.map(({ _docId, ...doc }) => writeLog(ES_READS_INDEX, doc, { id: _docId, undated: true })),
   ])
 }
 

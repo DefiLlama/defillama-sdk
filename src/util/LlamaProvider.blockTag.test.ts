@@ -272,3 +272,34 @@ test('the rpcs after one whose read failed are still probed at the block asked f
   expect(probes('https://latest-a.example')).toBe(1)
   expect(probes('https://latest-b.example')).toBe(1)
 })
+
+test.each([HEAD, HEAD - 1])('a first numeric read at %s does not mark a tag-ignoring rpc honest for older blocks', async (nearHeadBlock) => {
+  nodes = {
+    'https://latest.example': { probe: atHead, answer: word(111) },
+    'https://archive.example': { probe: atBlock, answer: word(222) },
+  }
+  const p = providerFor(['https://latest.example', 'https://archive.example'])
+  expect(await p.call({ to: TARGET, data: '0x01', blockTag: nearHeadBlock })).toBe(word(111))
+  expect(await p.call({ to: TARGET, data: '0x02', blockTag: 100 })).toBe(word(222))
+  expect(probes('https://latest.example')).toBe(2)
+})
+
+test('probes custom Multicall3 address for chains like era instead of canonical address', async () => {
+  process.env.ERA_RPC = 'https://era-latest.example,https://era-archive.example'
+  const eraHead = 5_000_000
+  try {
+    nodes = {
+      'https://era-latest.example': { head: eraHead, probe: () => word(eraHead), answer: word(111) },
+      'https://era-archive.example': { head: eraHead, probe: atBlock, answer: word(222) },
+    }
+    const p = getProvider('era' as any) as any
+    // block 4_000_000 is after era's Multicall3 deployment block (3_908_235)
+    const out = await p.call({ to: TARGET, data: '0x01', blockTag: 4_000_000 })
+    expect(out).toBe(word(222))
+    const probeCall = post.mock.calls.find(([, body]) => body.method === 'eth_call' && body.params[0].data === PROBE_DATA)
+    expect(probeCall).toBeDefined()
+    expect(probeCall![1].params[0].to).toBe('0xF9cda624FBC7e059355ce98a31693d299FACd963')
+  } finally {
+    delete process.env.ERA_RPC
+  }
+})

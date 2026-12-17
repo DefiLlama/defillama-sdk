@@ -42,6 +42,11 @@ export async function getCurrentBlocks(chains: Chain[] | undefined = undefined) 
   };
 }
 
+function isDeterministicBlockError(e: any): boolean {
+  const msg = getErrorText(e)
+  return /is in the future|before the earliest available block|not after the requested timestamp|more than 1 hour away|No RPCs available/i.test(msg)
+}
+
 export async function getBlock(chain: Chain, timestamp?: number, options: LookupBlockOptionalParams = {}): Promise<Block> {
   if (!timestamp)
     return getCurrentChainBlock(chain)
@@ -53,6 +58,7 @@ export async function getBlock(chain: Chain, timestamp?: number, options: Lookup
       return res
     } catch (e) {
       error = e
+      if (isDeterministicBlockError(e)) break
     }
   }
   throw error
@@ -113,10 +119,15 @@ async function fetchBlockFromProvider(
   height: number | "latest",
   chain: string | undefined
 ) {
-  const provider = getExtraProvider(chain ?? "ethereum");
+  const resolvedChain = chain ?? "ethereum";
+  if (typeof height === "number") {
+    const cached = blockTimeCache[resolvedChain]?.[height];
+    if (cached) return cached;
+  }
+  const provider = getExtraProvider(resolvedChain);
   const block = await provider.getBlock(height);
   if (block === null) {
-    throw new Error(`Can't get block of chain ${chain ?? "ethereum"}`);
+    throw new Error(`Can't get block of chain ${resolvedChain}`);
   }
   return block;
 }
@@ -203,7 +214,8 @@ async function searchEarliestAvailableBlock(low: number, chain: string): Promise
   // (sei answers "method handler crashed" for blocks just above its reported horizon); retry once to rule out a blip
   async function isBlockAvailable(block: number, retry = true): Promise<boolean> {
     try {
-      await fetchBlockFromProvider(block, chain)
+      const res = await fetchBlockFromProvider(block, chain)
+      addBlockToCache(chain, res)
       return true
     } catch (e) {
       const earliest = getEarliestAvailableFromError(e, block)
@@ -296,10 +308,69 @@ const inflightLookups: {
   [key: string]: Promise<Block> | undefined
 } = {}
 
+function getFloorBlockForChain(chain: string, head?: TimestampBlock) {
+  let floor = intialBlocks[chain] ?? 100
+  const envLowValue = process.env[`${chain.toUpperCase()}_BLOCK_LOW`]
+  if (envLowValue) floor = parseInt(envLowValue)
+  floor = Math.max(floor, earliestAvailableBlock[chain] ?? 0)
+  if (head && earliestAvailableBlockRange[chain]) floor = Math.max(floor, head.number - earliestAvailableBlockRange[chain]!)
+  return floor
+}
+
+function getCachedBoundsForChain(chain: string, timestamp: number, exact: boolean) {
+  const cache = getChainBlockTimeCache(chain)
+  let low: TimestampBlock | undefined
+  let high: TimestampBlock | undefined
+  for (const key in cache) {
+    const entry = cache[key]
+    if (entry.timestamp <= timestamp) {
+      if (exact) {
+        // a cached exact answer and the block after it close the bracket, so a repeated lookup needs no call
+        if (!low || entry.number > low.number) low = entry
+      } else {
+        if (!low || entry.timestamp > low.timestamp) low = entry
+      }
+    } else if (entry.timestamp > timestamp) {
+      if (!high || entry.timestamp < high.timestamp) high = entry
+    }
+  }
+  return { low, high }
+}
+
+function lookupBlockFromCache(
+  chain: string,
+  timestamp: number,
+  allowedTimeRange: number,
+  acceptableBlockImprecision: number
+): Block | undefined {
+  if (chain === 'waves' || earliestAvailableBlockRange[chain]) return undefined
+  const exact = allowedTimeRange === 0
+  const floor = getFloorBlockForChain(chain)
+  const { low: rawLow, high } = getCachedBoundsForChain(chain, timestamp, exact)
+  const low = rawLow && rawLow.number >= floor ? rawLow : undefined
+
+  if (exact) {
+    if (!low || !high || high.number - low.number > 1) return undefined
+    if (Math.abs(low.timestamp - timestamp) > 3600 && chain !== 'bsc' && !shouldSkipBlockValidation(chain)) return undefined
+    return { number: low.number, block: low.number, timestamp: low.timestamp }
+  }
+
+  let best: TimestampBlock | undefined = low
+  if (high && (!best || Math.abs(high.timestamp - timestamp) < Math.abs(best.timestamp - timestamp))) best = high
+  if (!best) return undefined
+  const imprecision = Math.abs(best.timestamp - timestamp)
+  const preciseEnough = imprecision <= allowedTimeRange || (!!low && !!high && high.number - low.number <= acceptableBlockImprecision)
+  if (!preciseEnough) return undefined
+  if (imprecision > 3600 && chain !== 'bsc' && !shouldSkipBlockValidation(chain)) return undefined
+  return { number: best.number, block: best.number, timestamp: best.timestamp }
+}
+
 export async function lookupBlock(timestamp: number, extraParams?: LookupBlockOptionalParams): Promise<Block> {
-  const { chain = "ethereum", allowedTimeRange, acceptableBlockImprecision } = extraParams ?? {};
+  const { chain = "ethereum", allowedTimeRange = 5 * 60, acceptableBlockImprecision = 10 } = extraParams ?? {};
   if (timestamp > Date.now() / 1000)
     throw new Error(`Requesting for block in the future ${timestamp} is in the future, current time is ${Math.floor(Date.now() / 1000)}`);
+  const cached = lookupBlockFromCache(chain, timestamp, allowedTimeRange, acceptableBlockImprecision)
+  if (cached) return cached
   const key = [chain, timestamp, allowedTimeRange, acceptableBlockImprecision].join(':')
   if (!inflightLookups[key]) {
     const limiter = getChainLimiter(chain)
@@ -377,6 +448,31 @@ async function getRecentBlockTime(chain: string, anchor: TimestampBlock, floor: 
   const cached = recentBlockTimes[chain]
   if (cached && Date.now() - cached.updatedAt < blockTimeCacheDuration) return cached.blockTime
 
+  // reuse a cached block near the sample window when available to avoid an extra RPC call
+  const cache = blockTimeCache[chain]
+  if (cache) {
+    let bestSample: TimestampBlock | undefined
+    let bestDist = Infinity
+    for (const key in cache) {
+      const entry = cache[key]
+      const span = anchor.number - entry.number
+      if (entry.number >= floor && span >= 1_000 && span <= 50_000) {
+        const dist = Math.abs(span - blockTimeSampleSize)
+        if (dist < bestDist) {
+          bestDist = dist
+          bestSample = entry
+        }
+      }
+    }
+    if (bestSample) {
+      const blockTime = (anchor.timestamp - bestSample.timestamp) / (anchor.number - bestSample.number)
+      if (blockTime > 0 && isFinite(blockTime)) {
+        recentBlockTimes[chain] = { blockTime, updatedAt: Date.now() }
+        return blockTime
+      }
+    }
+  }
+
   const sample = await fetchAvailableBlock(Math.max(floor, anchor.number - blockTimeSampleSize), chain)
   if (sample.number >= anchor.number) return 2 // pruning horizon is above the anchor, nothing to measure, rough guess, don't cache
   onBlock(sample)
@@ -446,10 +542,16 @@ async function _lookupBlock(
         // bracketed: interpolate between the bounds, bisect when the previous step didn't at least halve the bracket
         const width = highBlock!.number - lowBlock.number
         if (width <= 1) break
-        let guess = lowBlock.number + Math.round((timestamp - lowBlock.timestamp) * width / (highBlock!.timestamp - lowBlock.timestamp))
-        if (width > lastBracketWidth / 2) guess = Math.floor((lowBlock.number + highBlock!.number) / 2)
-        lastBracketWidth = width
-        guesses = [clamp(guess, lowBlock.number + 1, highBlock!.number - 1)]
+        if (exact && width <= 5) {
+          // close a tiny exact bracket in one parallel round trip instead of sequential bisections
+          guesses = []
+          for (let b = lowBlock.number + 1; b < highBlock!.number; b++) guesses.push(b)
+        } else {
+          let guess = lowBlock.number + Math.round((timestamp - lowBlock.timestamp) * width / (highBlock!.timestamp - lowBlock.timestamp))
+          if (width > lastBracketWidth / 2) guess = Math.floor((lowBlock.number + highBlock!.number) / 2)
+          lastBracketWidth = width
+          guesses = [clamp(guess, lowBlock.number + 1, highBlock!.number - 1)]
+        }
       } else {
         // only an upper bound: extrapolate back from it using the recent block time
         if (highBlock!.number <= floor) break // requested time is before the available history
@@ -501,12 +603,7 @@ async function _lookupBlock(
   }
 
   function getFloorBlock(head?: TimestampBlock) {
-    let floor = intialBlocks[chain] ?? 100
-    const envLowValue = process.env[`${chain.toUpperCase()}_BLOCK_LOW`]
-    if (envLowValue) floor = parseInt(envLowValue)
-    floor = Math.max(floor, earliestAvailableBlock[chain] ?? 0)
-    if (head && earliestAvailableBlockRange[chain]) floor = Math.max(floor, head.number - earliestAvailableBlockRange[chain]!)
-    return floor
+    return getFloorBlockForChain(chain, head)
   }
 
   function beforeHistoryError() {
@@ -544,27 +641,16 @@ async function _lookupBlock(
   }
 
   function getCachedBounds() {
-    const cache = getChainBlockTimeCache(chain)
-    let low: TimestampBlock | undefined
-    let high: TimestampBlock | undefined
-    for (const key in cache) {
-      const entry = cache[key]
-      if (exact && entry.timestamp <= timestamp) {
-        // a cached exact answer and the block after it close the bracket, so a repeated lookup needs no call
-        if (!low || entry.number > low.number) low = entry
-      } else if (entry.timestamp < timestamp) {
-        if (!low || entry.timestamp > low.timestamp) low = entry
-      } else if (entry.timestamp > timestamp) {
-        if (!high || entry.timestamp < high.timestamp) high = entry
-      }
-    }
-    return { low, high }
+    return getCachedBoundsForChain(chain, timestamp, exact)
   }
 }
 
 export async function getTimestamp(height: number, chain: Chain) {
+  const cached = blockTimeCache[chain]?.[height]
+  if (cached) return cached.timestamp
   const provider = getExtraProvider(chain);
   const block = await provider.getBlock(height)
+  if (block) addBlockToCache(chain, block)
   return block!.timestamp
 }
 

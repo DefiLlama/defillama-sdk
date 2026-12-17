@@ -73,6 +73,25 @@ test.each([100, 101, 102, 256])('%s inclusive blocks under a cap of 100 stay ins
   for (let i = 1; i < sorted.length; i++) expect(sorted[i][0]).toBeLessThanOrEqual(sorted[i - 1][1] + 1)
 })
 
+test('chunked getLogs with local cache fetches every chunk once without double-fetching', async () => {
+  const store: Record<string, any> = {}
+  cached.mockImplementation(async (key: string) => store[key] ? JSON.parse(JSON.stringify(store[key])) : {})
+  saved.mockImplementation(async (key: string, data: any) => { store[key] = JSON.parse(JSON.stringify(data)) })
+
+  const asked = recordRanges()
+  await getLogs({
+    chain: 'ethereum', target: TARGETS[0], eventAbi: TRANSFER,
+    fromBlock: 1_000_000, toBlock: 1_001_999,
+    maxBlockRange: 500, skipIndexer: true, skipCache: false,
+  })
+  expect(asked).toEqual([
+    [1_000_000, 1_000_499],
+    [1_000_500, 1_000_999],
+    [1_001_000, 1_001_499],
+    [1_001_500, 1_001_999],
+  ])
+})
+
 test('cacheInCloud reads cache once and still respects inclusive maxBlockRange', async () => {
   const asked = recordRanges()
   await getLogs({

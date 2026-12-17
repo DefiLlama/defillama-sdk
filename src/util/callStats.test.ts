@@ -312,10 +312,14 @@ describe("recordReads", () => {
     expect(readDocs![0]).toMatchObject({ chain: 'bsc', balanceCount: 1, callCount: 0, calls: [] })
     const again = buildDocs(stats, meta, { success: true }).readDocs!
     const other = buildDocs(stats, { ...meta, name: 'other' }, { success: true }).readDocs!
+    const otherAdapterType = buildDocs(stats, { ...meta, adapterType: 'fees' }, { success: true }).readDocs!
+    const otherType = buildDocs(stats, { ...meta, type: 'dexs' }, { success: true }).readDocs!
     expect(again[1]._docId).toBe(readDocs![1]._docId)
     expect(again[1]._docId).toMatch(/^[0-9a-f]{40}$/)
     expect(again[0]._docId).not.toBe(again[1]._docId)
     expect(other[1]._docId).not.toBe(again[1]._docId)
+    expect(otherAdapterType[1]._docId).not.toBe(again[1]._docId)
+    expect(otherType[1]._docId).not.toBe(again[1]._docId)
   })
 
   test("buildDocs: no readDocs for a failed or interrupted run, readDocs kept under minCalls", () => {
@@ -373,6 +377,7 @@ describe("recordReads", () => {
     expect(writes).toHaveLength(2)
     expect(writes[0][2]?.id).toMatch(/^[0-9a-f]{40}$/)
     expect(writes[0][2]?.id).toBe(writes[1][2]?.id)
+    expect(writes[0][2]?.undated).toBe(true)
     expect(writes[0][1]).not.toHaveProperty('_docId')
     expect(writes[0][1]).toMatchObject({ chain: 'ethereum', calls: [`${A}|x`], callCount: 1 })
   })

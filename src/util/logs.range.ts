@@ -16,12 +16,16 @@ const rangeComplaint = [
   /more than \d+ results/i,
   /result set too large/i,
   /response size/i,
+  /payload too large/i,
   /block ?range/i,
   /range too (?:large|wide|big)/i,
   /must not exceed/i,
   /limited to/i,
   /too many blocks/i,
   /query (?:timed out|timeout)/i,
+  /timeout of \d+ms exceeded/i,
+  /gateway time-?out/i,
+  /(?:status code|http)\s*(?:413|504)\b/i,
   /exceeds? the (?:maximum|limit)/i,
 ]
 
@@ -41,11 +45,20 @@ const notAboutRange = [
   /archive (?:requests?|node|mode|data|state) (?:require|not|unavail)/i,
 ]
 
-export function isRangeTooWideError(e: any): boolean {
-  const text = getErrorText(e)
+function getErrorEntries(e: any): any[] {
+  if (e?.llamaRPCError && Array.isArray(e.errors) && e.errors.length) return e.errors
+  return [e]
+}
+
+function isEntryRangeTooWide(entry: any): boolean {
+  const text = getErrorText(entry)
   if (!text) return false
   if (notAboutRange.some((p) => p.test(text))) return false
   return rangeComplaint.some((p) => p.test(text))
+}
+
+export function isRangeTooWideError(e: any): boolean {
+  return getErrorEntries(e).some(isEntryRangeTooWide)
 }
 
 const spanHints = [
@@ -60,8 +73,8 @@ const spanHints = [
 
 const windowHint = /retry with the (?:block )?range\s+(\d+)\s*-\s*(\d+)/i
 
-export function getHintedBlockSpan(e: any): number | undefined {
-  const text = getErrorText(e)
+function getEntryHintedSpan(entry: any): number | undefined {
+  const text = getErrorText(entry)
   if (!text) return undefined
 
   const window = text.match(windowHint)
@@ -76,4 +89,15 @@ export function getHintedBlockSpan(e: any): number | undefined {
     .map(Number)
     .filter((n) => n > 0)
   return spans.length ? Math.min(...spans) : undefined
+}
+
+export function getHintedBlockSpan(e: any): number | undefined {
+  const entries = getErrorEntries(e)
+  const spans: number[] = []
+  for (const entry of entries) {
+    if (entries.length > 1 && !isEntryRangeTooWide(entry)) continue
+    const span = getEntryHintedSpan(entry)
+    if (span !== undefined) spans.push(span)
+  }
+  return spans.length ? Math.max(...spans) : undefined
 }
