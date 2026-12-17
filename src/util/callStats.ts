@@ -647,7 +647,7 @@ export async function report(stats: CallStats | CallStatsSnapshot, { success, ru
   await Promise.all([
     ...chainDocs.map(doc => writeLog(ES_INDEX, doc)),
     ...hostDocs.map(doc => writeLog(ES_HOST_INDEX, doc)),
-    ...readDocs.map(({ _docId, ...doc }) => writeLog(ES_READS_INDEX, doc, _docId)),
+    ...readDocs.map(({ _docId, ...doc }) => writeLog(ES_READS_INDEX, doc, { id: _docId })),
   ])
 }
 

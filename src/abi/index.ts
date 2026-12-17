@@ -69,6 +69,7 @@ type CallOptions = {
   chain?: Chain | string;
   skipCache?: boolean;
   logArray?: LogArray;
+  _skipRecordReads?: boolean;
 }
 
 type MulticallOptions = {
@@ -86,6 +87,7 @@ type MulticallOptions = {
   contractCalls?: any;
   permitFailure?: boolean;
   logArray?: LogArray;
+  _skipRecordReads?: boolean;
 }
 
 function normalizeParams(params: CallParams): (any)[] {
@@ -111,7 +113,7 @@ function isValidTarget(target: string, chain?: string) {
   return target.startsWith('0x') && target !== nullAddress
 }
 
-export async function call(params: CallOptions, _skipRecordReads = false): Promise<any> {
+export async function call(params: CallOptions): Promise<any> {
   if (!params.abi) throw new Error('Missing ABI parameter ("abis" is supported only in abi2/ChainApi)!')
 
   if (params.chain === 'tron')
@@ -121,7 +123,7 @@ export async function call(params: CallOptions, _skipRecordReads = false): Promi
   fixBlockTag(params)
   const chain = params.chain ?? "ethereum";
   if (catchedABIs[params.abi]) params.abi = catchedABIs[params.abi]
-  if (!_skipRecordReads) recordReads(chain, params.abi, [{ target: params.target, params: params.params }])
+  if (!params._skipRecordReads) recordReads(chain, params.abi, [{ target: params.target, params: params.params }])
   let errorParams: any = { ...params }
   let rpcCalled = false
   try {
@@ -193,7 +195,7 @@ export async function bytecodeCall(params: ByteCodeCallOptions): Promise<any> {
   };
 }
 
-export async function multiCall(params: MulticallOptions, _skipRecordReads = false): Promise<any> {
+export async function multiCall(params: MulticallOptions): Promise<any> {
 
   if (!params.abi) throw new Error('Missing ABI parameter ("abis" is supported only in abi2/ChainApi)!')
 
@@ -242,7 +244,7 @@ export async function multiCall(params: MulticallOptions, _skipRecordReads = fal
     })
     params.contractCalls = contractCalls
   }
-  if (!_skipRecordReads) recordReads(chain, params.abi, contractCalls)
+  if (!params._skipRecordReads) recordReads(chain, params.abi, contractCalls)
   if (!params.skipCache) return cachedMultiCall(params)
 
   const abi = resolveABI(params.abi);
@@ -346,7 +348,7 @@ const CACHED_FAILURE_MESSAGE = 'call failed on previous runs, the failure is cac
 async function cachedCall(params: CallOptions) {
   params.skipCache = true
   const rule = getCacheRule(params)
-  if (!rule) return call(params, true)
+  if (!rule) return call({ ...params, _skipRecordReads: true })
 
   const chain = params.chain ?? 'ethereum'
   const options = { isRecent: isRecentCall(params) }
@@ -362,7 +364,7 @@ async function cachedCall(params: CallOptions) {
 
   let value: any
   try {
-    value = await call(params, true)
+    value = await call({ ...params, _skipRecordReads: true })
   } catch (e: any) {
     // an rpc failure says nothing about the contract, only a contract level failure is remembered
     if (e?.isContractFailure)
@@ -401,7 +403,7 @@ async function cachedMultiCall(params: MulticallOptions) {
   if (!rule) {
     if (!validCalls.length) return { output: response }
     params.contractCalls = validCalls
-    const { output } = await multiCall(params, true)
+    const { output } = await multiCall({ ...params, _skipRecordReads: true })
     output.forEach((value: any, i: number) => {
       response[validIndices[i]] = value
     })
@@ -441,7 +443,7 @@ async function cachedMultiCall(params: MulticallOptions) {
     params.permitFailure = true
     let fetched: any[]
     try {
-      fetched = (await multiCall(params, true)).output
+      fetched = (await multiCall({ ...params, _skipRecordReads: true })).output
     } finally {
       params.permitFailure = permitFailure
     }

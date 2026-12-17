@@ -33,7 +33,7 @@ export function getClient() {
 
 export async function writeLog(index: string, log: {
   [key: string]: any
-}, id?: string) {
+}, { id }: { id?: string } = {}) {
   const client = getClient()
   if (!client) return;
   index = addYearAndMonth(index)
