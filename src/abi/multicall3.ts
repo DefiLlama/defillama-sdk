@@ -254,6 +254,7 @@ const DEPLOYMENT_BLOCK = {
   europa: 1,
   rise: 1,
   zero: 71251,
+  merlin: 11396486,
 } as {
   [key: string | Chain]: number
 }
@@ -461,4 +462,5 @@ const CUSTOM_MULTICALL_ADDRESSES: { [key: string]: string } = {
   'shido': '0xe3da1EC9e9BfEa1fE8C5905133c36A86351e4561',
   'prom': '0xfF785aF3De8C2cb5727A8665984E741c16679131',
   'btcwchain': '0xA0093EA76633A983364cb2582959870eaffDdea0',
+  'merlin': '0x46063722c010AF39E465d286B84936A12aFb81F0',
 }
