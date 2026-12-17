@@ -10,8 +10,8 @@ import type { Balances, StringNumber, Address } from "../types";
 import { ENV_CONSTANTS, getBoolEnvValue } from "./env";
 import crypto from 'crypto';
 
-const sharedHttpAgent = new http.Agent({ keepAlive: true, maxSockets: 64, maxFreeSockets: 16 });
-const sharedHttpsAgent = new https.Agent({ keepAlive: true, maxSockets: 64, maxFreeSockets: 16 });
+const sharedHttpAgent = new http.Agent({ keepAlive: true, maxFreeSockets: 16 });
+const sharedHttpsAgent = new https.Agent({ keepAlive: true, maxFreeSockets: 16 });
 const MAX_TRON_ADDR_CACHE = 10_000;
 const tronToEvmCache = new Map<string, string>();
 const evmToTronCache = new Map<string, string>();

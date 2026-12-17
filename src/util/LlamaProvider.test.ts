@@ -61,3 +61,45 @@ test('health check drops a node whose eth_blockNumber answers with HTML', async 
   process.env.SKIP_RPC_CHECK = 'true'
   expect(p.rpcs.map((i: any) => i.url)).toEqual([GOOD])
 })
+
+test.each(['execution reverted', 'out of gas'])('a single rpc returning %s still falls over to the next rpc', async (errMsg) => {
+  badResponse = () => ({ data: { jsonrpc: '2.0', id: 1, error: { code: -32000, message: errMsg } } })
+  const out = await provider().call({ to: TARGET, data: '0x' })
+  expect(out).toBe(RESULT)
+  expect(post).toHaveBeenCalledTimes(2)
+  expect(post.mock.calls[0][0]).toBe(BAD)
+  expect(post.mock.calls[1][0]).toBe(GOOD)
+})
+
+test('two rpcs confirming execution reverted fails fast without trying a third rpc, whereas out of gas keeps trying', async () => {
+  const RPC1 = 'https://rev1.example'
+  const RPC2 = 'https://rev2.example'
+  const RPC3 = 'https://rev3.example'
+  process.env.TESTREVERTQUORUM_RPC = `${RPC1},${RPC2},${RPC3}`
+  const p = getProvider('testrevertquorum' as any) as any
+
+  post.mockImplementation(async () => ({ data: { jsonrpc: '2.0', id: 1, error: { code: -32000, message: 'execution reverted' } } }))
+  await expect(p.call({ to: TARGET, data: '0x' })).rejects.toMatchObject({ llamaRPCError: true })
+  expect(post).toHaveBeenCalledTimes(2)
+
+  jest.clearAllMocks()
+  post.mockImplementation(async () => ({ data: { jsonrpc: '2.0', id: 1, error: { code: -32000, message: 'out of gas' } } }))
+  await expect(p.call({ to: TARGET, data: '0x' })).rejects.toMatchObject({ llamaRPCError: true })
+  expect(post).toHaveBeenCalledTimes(3)
+})
+
+test('startup health check retries once before removing an rpc', async () => {
+  process.env.SKIP_RPC_CHECK = ''
+  const FLAKY = 'https://flaky-startup.example'
+  process.env.TESTSTARTUPRETRY_RPC = `${FLAKY},${GOOD}`
+  let flakyCalls = 0
+  post.mockImplementation(async (url: string) => {
+    if (url === FLAKY && ++flakyCalls === 1) throw new Error('timeout of 8000ms exceeded')
+    return { data: { jsonrpc: '2.0', id: 1, result: '0x100' } }
+  })
+  const p = getProvider('teststartupretry' as any) as any
+  await p._isReady
+  process.env.SKIP_RPC_CHECK = 'true'
+  expect(flakyCalls).toBe(2)
+  expect(p.rpcs.map((i: any) => i.url)).toEqual([FLAKY, GOOD])
+})

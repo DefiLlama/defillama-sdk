@@ -117,10 +117,11 @@ const algorandBlockProvider = {
 
 async function fetchBlockFromProvider(
   height: number | "latest",
-  chain: string | undefined
+  chain: string | undefined,
+  skipCache = false
 ) {
   const resolvedChain = chain ?? "ethereum";
-  if (typeof height === "number") {
+  if (!skipCache && typeof height === "number") {
     const cached = blockTimeCache[resolvedChain]?.[height];
     if (cached) return cached;
   }
@@ -214,7 +215,8 @@ async function searchEarliestAvailableBlock(low: number, chain: string): Promise
   // (sei answers "method handler crashed" for blocks just above its reported horizon); retry once to rule out a blip
   async function isBlockAvailable(block: number, retry = true): Promise<boolean> {
     try {
-      const res = await fetchBlockFromProvider(block, chain)
+      // always query the node directly: a week-old file cache entry could hide a pruned block
+      const res = await fetchBlockFromProvider(block, chain, true)
       addBlockToCache(chain, res)
       return true
     } catch (e) {
@@ -355,11 +357,13 @@ function lookupBlockFromCache(
     return { number: low.number, block: low.number, timestamp: low.timestamp }
   }
 
+  // Require a cached upper bound after `timestamp` (matching _lookupBlock's `!highBlock` check)
+  // so near-now lookups still consult the chain head instead of returning an older cached block.
+  if (!high) return undefined
   let best: TimestampBlock | undefined = low
-  if (high && (!best || Math.abs(high.timestamp - timestamp) < Math.abs(best.timestamp - timestamp))) best = high
-  if (!best) return undefined
+  if (!best || Math.abs(high.timestamp - timestamp) < Math.abs(best.timestamp - timestamp)) best = high
   const imprecision = Math.abs(best.timestamp - timestamp)
-  const preciseEnough = imprecision <= allowedTimeRange || (!!low && !!high && high.number - low.number <= acceptableBlockImprecision)
+  const preciseEnough = imprecision <= allowedTimeRange || (!!low && high.number - low.number <= acceptableBlockImprecision)
   if (!preciseEnough) return undefined
   if (imprecision > 3600 && chain !== 'bsc' && !shouldSkipBlockValidation(chain)) return undefined
   return { number: best.number, block: best.number, timestamp: best.timestamp }

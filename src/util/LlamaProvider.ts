@@ -10,10 +10,10 @@ import { registerEndpoints, recordMethod } from "./callStats";
 import { CUSTOM_MULTICALL_ADDRESSES, DEPLOYMENT_BLOCK, MULTICALL_V3_ADDRESS } from "../abi/multicall3Config";
 import { tronToEvmAddress } from "./common";
 
-const rpcHttpAgent = new http.Agent({ keepAlive: true, maxSockets: 64, maxFreeSockets: 16 });
-const rpcHttpsAgent = new https.Agent({ keepAlive: true, maxSockets: 64, maxFreeSockets: 16 });
+const rpcHttpAgent = new http.Agent({ keepAlive: true, maxFreeSockets: 16 });
+const rpcHttpsAgent = new https.Agent({ keepAlive: true, maxFreeSockets: 16 });
 const RPC_FAILURE_COOLDOWN_MS = 30_000;
-const REVERT_PATTERN = /revert|invalid opcode|out of gas|invalid jump|stack underflow|stack overflow|bad instruction/i;
+const REVERT_PATTERN = /revert|invalid opcode|invalid jump|stack underflow|stack overflow|bad instruction/i;
 
 let buildProviders: any = undefined
 if (process.env['TEST_MODE']) {
@@ -121,7 +121,7 @@ export class LlamaProvider extends FallbackProvider {
 
     async function checkRPCWorks({ url }: ProviderWithURL) {
       try {
-        const block = await httpRPC.getBlockNumber(url, { retries: 0, timeoutEnvKey: 'LLAMA_PROVIDER_RPC_HEALTH_CHECK_TIMEOUT', defaultTimeout: '8000' })
+        const block = await httpRPC.getBlockNumber(url, { retries: 1, timeoutEnvKey: 'LLAMA_PROVIDER_RPC_HEALTH_CHECK_TIMEOUT', defaultTimeout: '8000' })
         currentBlocks[url] = block
       } catch (e) {
         if (ENV_CONSTANTS.LOG_LLAMA_PROVIDER_CALLS)
@@ -246,6 +246,7 @@ export class LlamaProvider extends FallbackProvider {
     // historical call / getBalance: rpcs that run it at the latest block are tried after the others, see _ignoresBlockTag
     const historicalBlock = isArchivalRequest ? blockTagNumber(params[1]) : undefined
     const triedLast = new Set<string>()
+    let revertCount = 0
 
     for (let i = 0; i < runners.length; i++) {
       const runner = runners[i]
@@ -264,9 +265,9 @@ export class LlamaProvider extends FallbackProvider {
         // malformed body) is an Error instance. Used to tell a contract revert from an rpc failure, see isContractRevert
         const jsonRpcError = !!e && !(e instanceof Error)
         errors.push({ host: runner.url, error: (e?.message ?? e), jsonRpcError })
-        // A clean EVM contract revert on eth_call will revert identically on other nodes; fail fast instead of burning 6 more RPC calls
+        // Require two independent RPCs to confirm an EVM revert before failing fast: a single lagging/broken node can revert on valid state
         if (method === 'call' && jsonRpcError && REVERT_PATTERN.test(String(e?.message ?? e))) {
-          break
+          if (++revertCount >= 2) break
         }
         if (!jsonRpcError) {
           this.rpcCooldownUntil[runner.url] = Date.now() + RPC_FAILURE_COOLDOWN_MS

@@ -309,7 +309,7 @@ export class ChainApi {
 
     const chainStr = this.chain as string
     const isTron = chainStr === 'tron'
-    const normAddr = (addr: string) => isTron && addr.includes('T') ? addr : addr.toLowerCase()
+    const normAddr = (addr: any) => typeof addr === 'string' ? (isTron && addr.includes('T') ? addr : addr.toLowerCase()) : ''
 
     const blacklistedOwnerSet = new Set(getUniqueAddresses([...blacklistedOwners, nullAddress], chainStr))
     const blacklistedTokenSet = new Set(getUniqueAddresses(blacklistedTokens, chainStr))
@@ -325,6 +325,9 @@ export class ChainApi {
     let outIdx = 0
     for (let i = 0; i < pairs.length; i++) {
       let [t, o] = pairs[i]
+      if (typeof t !== 'string' || typeof o !== 'string') {
+        throw new Error(`Invalid token/owner pair in getTokenBalances: token=${String(t)}, owner=${String(o)}`)
+      }
       const normT = normAddr(t)
       const normO = normAddr(o)
       if (skipDuplicates) {

@@ -6,8 +6,8 @@ import runInPromisePool from "./promisePool";
 import { formError, sleepRandom } from "./common";
 import { sliceIntoChunks } from ".";
 
-const httpAgent = new http.Agent({ keepAlive: true, maxSockets: 64, maxFreeSockets: 16 });
-const httpsAgent = new https.Agent({ keepAlive: true, maxSockets: 64, maxFreeSockets: 16 });
+const httpAgent = new http.Agent({ keepAlive: true, maxFreeSockets: 16 });
+const httpsAgent = new https.Agent({ keepAlive: true, maxFreeSockets: 16 });
 
 type CoinsApiData = {
   decimals: number;
@@ -183,7 +183,9 @@ async function getPricesData(
 
   if (fetchPromise) {
     const trackedKeys = toFetch.map(PK => `${dataType}:${timestampString}:${PK.toLowerCase()}`);
-    const shared = fetchPromise.then(() => undefined, () => undefined);
+    // Preserve rejection so concurrent waiters rethrow the same failure instead of caching empty/unpriced results
+    const shared = fetchPromise.then(() => undefined);
+    shared.catch(() => {}); // prevent unhandledRejection if no concurrent waiter awaits `shared`
     for (const k of trackedKeys) inflightCoins.set(k, shared);
     try {
       await fetchPromise;

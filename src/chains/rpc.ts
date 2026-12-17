@@ -62,8 +62,8 @@ export interface JsonRpcCall {
 }
 
 const DEFAULT_TIMEOUT = 60_000
-const httpAgent = new http.Agent({ keepAlive: true, maxSockets: 64, maxFreeSockets: 16 })
-const httpsAgent = new https.Agent({ keepAlive: true, maxSockets: 64, maxFreeSockets: 16 })
+const httpAgent = new http.Agent({ keepAlive: true, maxFreeSockets: 16 })
+const httpsAgent = new https.Agent({ keepAlive: true, maxFreeSockets: 16 })
 
 // ---------------------------------------------------------------------------
 // endpoint resolution
