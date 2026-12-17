@@ -43,7 +43,7 @@ export async function getBalance(params: {
 }) {
 
   if (!params.target) throw new Error('getBalance: target is required')
-  recordBalanceRead('tron', params.target, ETHER_ADDRESS)
+  try { recordBalanceRead('tron', tronToEvmAddress(params.target), ETHER_ADDRESS) } catch { }
 
   const data = await limitRPCCalls(() => {
     if (!balanceCache[params.target])

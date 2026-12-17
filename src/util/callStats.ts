@@ -40,7 +40,8 @@ import diagnosticsChannel from 'diagnostics_channel'
 import { writeLog } from './elastic'
 import { debugLog, debugTable } from './debugLog'
 import { getEnvValue } from './env'
-import { ETHER_ADDRESS } from '../general'
+
+const ETHER_ADDRESS = '0x0000000000000000000000000000000000000000'
 
 /** one doc per (run, chain) */
 export const ES_INDEX = 'adapter-calls'
@@ -292,12 +293,16 @@ export function recordReads(chain: string | undefined, abi: unknown, calls: { ta
   } catch { /* never break the adapter */ }
 }
 
+function normalizeReadAddress(addr: string): string {
+  return addr.startsWith('0x') || addr.startsWith('0X') ? addr.toLowerCase() : addr
+}
+
 /** Record a balance read that does not go through an abi call (native coin, ethers contract). Same rules as `recordReads`. */
 export function recordBalanceRead(chain: string | undefined, owner: unknown, token: unknown): void {
   try {
     if (typeof owner !== 'string' || typeof token !== 'string') return
     const active = activeReads()
-    if (active) addRead(active.reads, 'balances', `${String(chain ?? 'ethereum').toLowerCase()}|${owner.toLowerCase()}|${token.toLowerCase()}`, active.max)
+    if (active) addRead(active.reads, 'balances', `${String(chain ?? 'ethereum').toLowerCase()}|${normalizeReadAddress(owner)}|${normalizeReadAddress(token)}`, active.max)
   } catch { /* never break the adapter */ }
 }
 
