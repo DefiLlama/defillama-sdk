@@ -2,16 +2,12 @@
 
 
 import axios, { AxiosError } from "axios";
-import http from "http";
-import https from "https";
 import * as ethers from 'ethers'
 import * as TronAddressFormatter from 'tron-format-address'
 import type { Balances, StringNumber, Address } from "../types";
 import { ENV_CONSTANTS, getBoolEnvValue } from "./env";
 import crypto from 'crypto';
 
-const sharedHttpAgent = new http.Agent({ keepAlive: true, maxFreeSockets: 16 });
-const sharedHttpsAgent = new https.Agent({ keepAlive: true, maxFreeSockets: 16 });
 const MAX_TRON_ADDR_CACHE = 10_000;
 const tronToEvmCache = new Map<string, string>();
 const evmToTronCache = new Map<string, string>();
@@ -323,12 +319,12 @@ export function formError(e: any, errorParams: any = {}): Error {
 }
 
 export async function fetchJson(url: string, params: any = {}) {
-  const res = await axios(url, { httpAgent: sharedHttpAgent, httpsAgent: sharedHttpsAgent, ...params }).catch(e => { throw formError(e) })
+  const res = await axios(url, params).catch(e => { throw formError(e) })
   return res.data
 }
 
 export async function postJson(url: string, data: any = {}, params: any = {}) {
-  const res = await axios.post(url, data, { httpAgent: sharedHttpAgent, httpsAgent: sharedHttpsAgent, ...params }).catch(e => { throw formError(e) })
+  const res = await axios.post(url, data, params).catch(e => { throw formError(e) })
   return res.data
 }
 

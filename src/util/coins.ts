@@ -1,13 +1,8 @@
 import axios from "axios";
-import http from "http";
-import https from "https";
 import { getEnvValue } from "./env";
 import runInPromisePool from "./promisePool";
 import { formError, sleepRandom } from "./common";
 import { sliceIntoChunks } from ".";
-
-const httpAgent = new http.Agent({ keepAlive: true, maxFreeSockets: 16 });
-const httpsAgent = new https.Agent({ keepAlive: true, maxFreeSockets: 16 });
 
 type CoinsApiData = {
   decimals: number;
@@ -63,8 +58,6 @@ async function fetchWithProFallback(body: any, subRoute: string) {
       return await restCallWrapper(() => axios.post(
         `https://pro-api.llama.fi/${proApiKey}/coins/${subRoute}`, body, {
         headers: { "Content-Type": "application/json" },
-        httpAgent,
-        httpsAgent,
       }), 2);
     } catch (e) {
       // fall through to the normal route below
@@ -75,8 +68,6 @@ async function fetchWithProFallback(body: any, subRoute: string) {
     `https://coins.llama.fi/${subRoute}`, body, {
     headers: { "Content-Type": "application/json" },
     params: { source: "internal", apikey: coinsApiKey },
-    httpAgent,
-    httpsAgent,
   }));
 }
 

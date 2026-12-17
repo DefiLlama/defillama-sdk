@@ -9,8 +9,6 @@
  * at the first entry, rotate to the next on failure and retry with backoff.
  */
 import axios, { AxiosRequestConfig } from "axios";
-import http from "http";
-import https from "https";
 import pLimit from "p-limit";
 import { getEnvRPC, getEnvValue, getWhitelistedRPCs } from "../util/env";
 import { formError, sleep } from "../util/common";
@@ -62,8 +60,6 @@ export interface JsonRpcCall {
 }
 
 const DEFAULT_TIMEOUT = 60_000
-const httpAgent = new http.Agent({ keepAlive: true, maxFreeSockets: 16 })
-const httpsAgent = new https.Agent({ keepAlive: true, maxFreeSockets: 16 })
 
 // ---------------------------------------------------------------------------
 // endpoint resolution
@@ -199,7 +195,7 @@ export async function runInChunks<T, R>(items: T[], fn: (chunk: T[], index: numb
 
 function buildAxiosConfig(options: HttpOptions): AxiosRequestConfig {
   const { timeout = DEFAULT_TIMEOUT, headers, params, axiosConfig } = options
-  return { timeout, headers, params, httpAgent, httpsAgent, ...axiosConfig }
+  return { timeout, headers, params, ...axiosConfig }
 }
 
 /**

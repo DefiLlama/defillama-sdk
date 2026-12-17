@@ -1,6 +1,4 @@
 import { AbstractProvider, AddressLike, Block, BlockTag, FallbackProvider, Filter, FilterByBlockHash, JsonRpcProvider, Log, TransactionRequest } from "ethers";
-import http from "http";
-import https from "https";
 import providerList from '../providers.json'
 import { getArchivalRPCs, getChainId, getChainRPCs, getEnvValue, getWhitelistedRPCs, ENV_CONSTANTS } from './env';
 import { debugLog, debugTable } from './debugLog';
@@ -10,8 +8,6 @@ import { registerEndpoints, recordMethod } from "./callStats";
 import { CUSTOM_MULTICALL_ADDRESSES, DEPLOYMENT_BLOCK, MULTICALL_V3_ADDRESS } from "../abi/multicall3Config";
 import { tronToEvmAddress } from "./common";
 
-const rpcHttpAgent = new http.Agent({ keepAlive: true, maxFreeSockets: 16 });
-const rpcHttpsAgent = new https.Agent({ keepAlive: true, maxFreeSockets: 16 });
 const RPC_FAILURE_COOLDOWN_MS = 30_000;
 const REVERT_PATTERN = /revert|invalid opcode|invalid jump|stack underflow|stack overflow|bad instruction/i;
 
@@ -444,8 +440,6 @@ function toHex(n: number | string) {
 async function rpcPost(rpc: string, method: string, params: any[], timeoutEnvKey: string, defaultTimeout: string): Promise<any> {
   const { data } = await axios.post(rpc, { jsonrpc: '2.0', id: 1, params, method }, {
     timeout: +(getEnvValue(timeoutEnvKey, defaultTimeout) as any),
-    httpAgent: rpcHttpAgent,
-    httpsAgent: rpcHttpsAgent,
   })
   if (!data || typeof data !== 'object' || Array.isArray(data))
     throw new Error(`${method} on ${rpc}: not a JSON-RPC response: ${String(data).slice(0, 120)}`)
