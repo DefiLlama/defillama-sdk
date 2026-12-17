@@ -135,4 +135,34 @@ describe('LlamaProvider getLogs runner selection', () => {
     expect(called).toHaveLength(7)
     expect(new Set(called).size).toBe(7)
   })
+
+  test('does not mutate caller filter bounds and sends valid hex on failover retry', async () => {
+    const provider = new LlamaProvider({
+      providers: ['https://rpc1.example', 'https://rpc2.example'].map(url => ({
+        url,
+        provider: new JsonRpcProvider(url),
+      })),
+      archivalRPCs: [],
+      chainId: 1,
+      chainName: 'ethereum',
+    }, { cacheTimeout: 5_000, quorum: 1, eventQuorum: 1 })
+    const post = jest.spyOn(axios, 'post').mockImplementation(async (url: any) => {
+      if (String(url) === 'https://rpc1.example') throw new Error('rpc down')
+      return { data: { result: [] } } as any
+    })
+
+    const filter = {
+      fromBlock: 1000,
+      toBlock: 2000,
+      address: '0x0000000000000000000000000000000000000000',
+      topics: [],
+    }
+
+    await expect(provider.getLogs(filter)).resolves.toEqual([])
+    expect(filter.fromBlock).toBe(1000)
+    expect(filter.toBlock).toBe(2000)
+    expect(post).toHaveBeenCalledTimes(2)
+    expect((post.mock.calls[0][1] as any).params[0]).toMatchObject({ fromBlock: '0x3e8', toBlock: '0x7d0' })
+    expect((post.mock.calls[1][1] as any).params[0]).toMatchObject({ fromBlock: '0x3e8', toBlock: '0x7d0' })
+  })
 })

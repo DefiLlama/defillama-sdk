@@ -417,9 +417,12 @@ const httpRPC = {
     return result;
   },
   getLogs: async (rpc: string, params: any): Promise<any> => {
-    params[0].fromBlock = toHex(params[0].fromBlock)
-    params[0].toBlock = toHex(params[0].toBlock)
-    const result = await rpcPost(rpc, 'eth_getLogs', params, 'LLAMA_PROVIDER_RPC_GET_LOGS_TIMEOUT', '30000')
+    const filter = params[0] ? {
+      ...params[0],
+      ...(params[0].fromBlock !== undefined ? { fromBlock: toHex(params[0].fromBlock) } : {}),
+      ...(params[0].toBlock !== undefined ? { toBlock: toHex(params[0].toBlock) } : {}),
+    } : params[0]
+    const result = await rpcPost(rpc, 'eth_getLogs', [filter, ...params.slice(1)], 'LLAMA_PROVIDER_RPC_GET_LOGS_TIMEOUT', '30000')
     if (!Array.isArray(result)) throw new Error(`eth_getLogs on ${rpc}: bad result ${JSON.stringify(result)}`)
     result.forEach((i: any) => {
       i.blockNumber = parseInt(i.blockNumber)
