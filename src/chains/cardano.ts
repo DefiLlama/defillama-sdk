@@ -33,9 +33,9 @@ import { getEndpoints, getLimiter, isRetryableError, joinUrl, shortUrl, withRetr
 // config
 // ---------------------------------------------------------------------------
 
-export const DEFAULT_ENDPOINT = "https://cardano-mainnet.blockfrost.io/api/v0"
+export const DEFAULT_ENDPOINT = "https://cardano-mainnet.blockfrost-m1.demeter.run"
 const ENDPOINT_ENV_KEY = 'CARDANO_BLOCKFROST'
-const PROJECT_ID_ENV_KEY = 'BLOCKFROST_PROJECT_ID'
+const API_KEY_ENV_KEY = 'DEMETER_API_KEY'
 const LIMITER_KEY = 'cardano'
 const CONCURRENCY = 5
 const DEFAULT_TIMEOUT = 120_000
@@ -61,18 +61,19 @@ export function getEndpoint(): string {
   return getEndpointList()[0]
 }
 
-/** All Blockfrost project ids from `BLOCKFROST_PROJECT_ID` (comma separated); throws when unset. */
-export function getProjectIds(): string[] {
-  const ids = (getEnvValue(PROJECT_ID_ENV_KEY) ?? '').split(',').map(i => i.trim()).filter(Boolean)
-  if (!ids.length) throw new Error(`[chains.cardano] missing Blockfrost api key: set the ${PROJECT_ID_ENV_KEY} env var (https://blockfrost.io)`)
-  return ids
-}
+/** All Demeter api keys from `DEMETER_API_KEY` (comma separated); throws when unset. */
+export function getApiKeys(): string[] {
+  const keys = (getEnvValue(API_KEY_ENV_KEY) ?? '').split(',').map(i => i.trim()).filter(Boolean)
+  if (!keys.length) throw new Error(`[chains.cardano] missing Demeter api key: set the ${API_KEY_ENV_KEY} env var (https://console.demeter.run)`)
+  return keys
+ }
 
-/** A random Blockfrost project id from `BLOCKFROST_PROJECT_ID`; throws when unset. */
-export function getProjectId(): string {
-  const ids = getProjectIds()
-  return ids[Math.floor(Math.random() * ids.length)]
-}
+/** A random Demeter api key from `DEMETER_API_KEY`; throws when unset. */
+export function getApiKey(): string {
+  const keys = getApiKeys()
+  return keys[Math.floor(Math.random() * keys.length)]
+ }
+
 
 // ---------------------------------------------------------------------------
 // types
@@ -177,7 +178,7 @@ function isNotFound(e: any) {
  */
 export async function blockfrost({ path, params, allowNotFound = false, timeout = DEFAULT_TIMEOUT, retries }: BlockfrostOptions): Promise<any> {
   const endpoints = getEndpointList()
-  const headers = { project_id: getProjectId(), 'Content-Type': 'application/json' } // one key per call, reused by retries
+  const headers = { 'dmtr-api-key': getApiKey(), 'Content-Type': 'application/json' } // one key per call, reused by retries
   const config = { timeout, headers, params }
   const limiter = getLimiter(LIMITER_KEY, CONCURRENCY)
 
