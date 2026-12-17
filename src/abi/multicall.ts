@@ -48,6 +48,32 @@ const AGGREGATE_PARAM_TYPES = [
 // available: chains without a multicall3 deployment, and blocks older than the multicall3 deployment (multicall3.ts).
 // A chain whose multicall3 exists from block 1 has no entry here.
 
+const v2ObjInterfaceCache = new WeakMap<object, { contractInterface: ethers.Interface, fd: ethers.FunctionFragment }>()
+const v2StrInterfaceCache = new Map<string, { contractInterface: ethers.Interface, fd: ethers.FunctionFragment }>()
+
+function getCachedV2Interface(functionABI: any) {
+  if (typeof functionABI === 'string') {
+    let cached = v2StrInterfaceCache.get(functionABI)
+    if (!cached) {
+      const contractInterface = new ethers.Interface([functionABI])
+      cached = { contractInterface, fd: contractInterface.fragments[0] as ethers.FunctionFragment }
+      v2StrInterfaceCache.set(functionABI, cached)
+    }
+    return cached
+  }
+  if (functionABI && typeof functionABI === 'object') {
+    let cached = v2ObjInterfaceCache.get(functionABI)
+    if (!cached) {
+      const contractInterface = new ethers.Interface([functionABI])
+      cached = { contractInterface, fd: contractInterface.fragments[0] as ethers.FunctionFragment }
+      v2ObjInterfaceCache.set(functionABI, cached)
+    }
+    return cached
+  }
+  const contractInterface = new ethers.Interface([functionABI])
+  return { contractInterface, fd: contractInterface.fragments[0] as ethers.FunctionFragment }
+}
+
 export default async function makeMultiCall(
   functionABI: any,
   calls: {
@@ -57,11 +83,13 @@ export default async function makeMultiCall(
   chain: Chain,
   block?: string | number,
 ) {
-  const contractInterface = new ethers.Interface([functionABI]);
-  let fd = contractInterface.fragments[0] as ethers.FunctionFragment
+  const { contractInterface, fd } = getCachedV2Interface(functionABI);
+  const emptyCallData = fd.inputs.length === 0 ? fd.selector : null;
 
   const contractCalls = calls.map((call) => {
-    const data = contractInterface.encodeFunctionData(fd, call.params);
+    const data = emptyCallData !== null && (!call.params || call.params.length === 0)
+      ? emptyCallData
+      : contractInterface.encodeFunctionData(fd, call.params);
     return {
       to: call.contract,
       data,
@@ -156,12 +184,18 @@ async function executeCalls(
   })
 }
 
+const networkMulticallAddressCache = {} as { [chain: string]: string | null };
+
 export async function multicallAddressOrThrow(chain: Chain) {
   const multicallEnv = getEnvMulticallAddress(chain)
   if (multicallEnv) return multicallEnv
-  const network = await getProvider(chain).getNetwork();
-  const address = multicallAddress(network?.chainId);
+  if (!Object.prototype.hasOwnProperty.call(networkMulticallAddressCache, chain)) {
+    const network = await getProvider(chain).getNetwork();
+    networkMulticallAddressCache[chain] = multicallAddress(network?.chainId);
+  }
+  const address = networkMulticallAddressCache[chain];
   if (address === null) {
+    const network = await getProvider(chain).getNetwork();
     const msg = `multicall is not available on the network ${network.chainId}`;
     console.error(msg);
     throw new Error(msg);
@@ -177,6 +211,7 @@ export async function networkSupportsMulticall(chain: Chain) {
   if (!networkMulticallCache.hasOwnProperty(chain)) {
     const network = await getProvider(chain)?.getNetwork();
     const address = multicallAddress(network?.chainId);
+    networkMulticallAddressCache[chain] = address;
     networkMulticallCache[chain] = address !== null;
   }
   return networkMulticallCache[chain];

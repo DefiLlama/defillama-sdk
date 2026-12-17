@@ -253,15 +253,35 @@ export async function getLogs(
     caches.push({ logs: newLogs, metadata: { fromBlock, toBlock } });
     caches.sort((a, b) => a.metadata.fromBlock - b.metadata.fromBlock);
 
-    // merge overlapping ranges
+    // merge overlapping or adjacent ranges
     const merged: logCache[] = [caches[0]];
-    caches.slice(1).forEach((c) => {
+    for (let i = 1; i < caches.length; i++) {
+      const c = caches[i];
       const last = merged[merged.length - 1];
-      if (last.metadata.toBlock + 1 >= c.metadata.fromBlock) {
+      if (last.metadata.toBlock + 1 === c.metadata.fromBlock) {
+        // strictly adjacent ranges cannot share blocks: validate and append in O(|c.logs|) instead of O(N) Set dedup
+        for (let j = 0; j < c.logs.length; j++) {
+          const item = c.logs[j];
+          if (
+            !(
+              Object.prototype.hasOwnProperty.call(item, "logIndex") ||
+              Object.prototype.hasOwnProperty.call(item, "index")
+            ) ||
+            !Object.prototype.hasOwnProperty.call(item, "transactionHash")
+          ) {
+            debugLog("Missing crucial field", item);
+            throw new Error("Missing crucial field: logIndex/index");
+          }
+          last.logs.push(item);
+        }
+        last.metadata.toBlock = c.metadata.toBlock;
+      } else if (last.metadata.toBlock >= c.metadata.fromBlock) {
         last.metadata.toBlock = Math.max(last.metadata.toBlock, c.metadata.toBlock);
         last.logs = dedupLogs(last.logs, c.logs);
-      } else merged.push(c);
-    });
+      } else {
+        merged.push(c);
+      }
+    }
     caches = merged;
 
     if (!skipCache) {
@@ -422,10 +442,46 @@ export function trimCachesForStorage(caches: logCache[], maxLogs = 200_000): log
   })
 }
 
+const filterTopicCache = new Map<string, string>();
+const eventInterfaceStrCache = new Map<string, { iface: Interface; event: EventFragment | null }>();
+const eventInterfaceObjCache = new WeakMap<object, { iface: Interface; event: EventFragment | null }>();
+
+function getCachedEventInterface(eventAbi: string | any): { iface: Interface; event: EventFragment | null } {
+  if (typeof eventAbi === "string") {
+    let cached = eventInterfaceStrCache.get(eventAbi);
+    if (!cached) {
+      const iface = new Interface([eventAbi]);
+      const event = (iface.fragments.find(f => f.type === "event") as EventFragment) ?? null;
+      cached = { iface, event };
+      if (eventInterfaceStrCache.size >= 5000) eventInterfaceStrCache.clear();
+      eventInterfaceStrCache.set(eventAbi, cached);
+    }
+    return cached;
+  }
+  if (eventAbi && typeof eventAbi === "object") {
+    let cached = eventInterfaceObjCache.get(eventAbi);
+    if (!cached) {
+      const iface = new Interface([eventAbi]);
+      const event = (iface.fragments.find(f => f.type === "event") as EventFragment) ?? null;
+      cached = { iface, event };
+      eventInterfaceObjCache.set(eventAbi, cached);
+    }
+    return cached;
+  }
+  const iface = new Interface([eventAbi]);
+  const event = (iface.fragments.find(f => f.type === "event") as EventFragment) ?? null;
+  return { iface, event };
+}
+
 export function toFilterTopic(topic: string): string {
   if (topic.startsWith("0x")) return topic;
+  const cached = filterTopicCache.get(topic);
+  if (cached) return cached;
   const fragment = EventFragment.from(topic);
-  return id(fragment.format());
+  const hashed = id(fragment.format());
+  if (filterTopicCache.size >= 5000) filterTopicCache.clear();
+  filterTopicCache.set(topic, hashed);
+  return hashed;
 }
 
 export type logCache = {
@@ -517,15 +573,14 @@ export async function getLogParams(
   let iface: Interface | undefined;
   let event: EventFragment | null = null;
   if (eventAbi) {
-    iface = new Interface([eventAbi]);
-    const fragments = iface.fragments.filter(f => f.type === 'event');
-    if (fragments.length > 0) {
-      event = fragments[0] as EventFragment;
-    }
+    const cached = getCachedEventInterface(eventAbi);
+    iface = cached.iface;
+    event = cached.event;
   }
 
   if (!topics?.length) {
     if (topic) topic = toFilterTopic(topic);
+    else if (event) topic = event.topicHash;
     else if (eventAbi) topic = toFilterTopic(eventAbi);
     else
       throw new Error("eventAbi | topic | topics are required");

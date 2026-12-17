@@ -69,6 +69,9 @@ const v4OnlyChainIdChainMapping: { [key: number]: string } = {
   });
 
 const allChainIdChainMapping: { [key: number]: string } = { ...indexerChainIdChainMapping, ...v4OnlyChainIdChainMapping };
+const chainNameToId: Record<string, number> = Object.fromEntries(
+  Object.entries(allChainIdChainMapping).map(([id, name]) => [name, +id])
+);
 const v4OnlyChainSet = new Set(Object.values(v4OnlyChainIdChainMapping));
 
 export type IndexerVersion = "v2" | "v4";
@@ -113,9 +116,9 @@ export function getChainIndexerVersion(chain: string): IndexerVersion {
 }
 
 function getChainId(chain: string): number {
-  const chainId = Object.entries(allChainIdChainMapping).find(([, chainName]) => chainName === chain)?.[0];
-  if (!chainId) throw new Error("Chain not supported");
-  return +chainId;
+  const chainId = chainNameToId[chain];
+  if (chainId === undefined) throw new Error("Chain not supported");
+  return chainId;
 }
 
 export const supportedChainSet2 = new Set(Object.values(allChainIdChainMapping));
@@ -432,7 +435,7 @@ async function decodeStreamingLogs(
   logs: any[], transformLog: LogDecoder, batchDecoder: LogDecoder["batch"], onlyArgs?: boolean,
 ) {
   for (const log of logs) normalizeLog(log, true);
-  if (!batchDecoder) return Promise.all(logs.map(log => transformLog(log)));
+  if (!batchDecoder) return logs.map(log => transformLog(log));
 
   // The historical streaming fast path returns args without buffered parsedLog metadata.
   const args = await batchDecoder(logs);
@@ -698,33 +701,48 @@ export async function getLogs(options: IndexerGetLogsOptions): Promise<any[]> {
     return collected;
   }
 
-  const allLogsPairs: Array<{ raw: any; transformed: any }> = [];
+  const splitByAddress = !!(targets?.length && !flatten);
+  const collectedLogs: any[] = [];
+  const addressBuckets: any[][] = splitByAddress ? targets.map(() => []) : [];
+  const addressIndexMap: Record<string, number> = splitByAddress
+    ? Object.fromEntries(targets.map((t, i) => [t.toLowerCase(), i]))
+    : {};
+  let totalCollected = 0;
+
   const debugTimeKey = `Indexer-getLogs-${chain}-${topic}-${address}_${Math.random()}`;
   if (debugMode) {
     debugLog("[Indexer] Pulling logs " + debugTimeKey);
     console.time(debugTimeKey);
   }
 
-  const transformBatchFn =
-    (transformLog as any).batch || ((logs: any[]) => Promise.all(logs.map((log: any) => transformLog(log))));
+  const batchDecoder = (transformLog as any).batch;
 
   const processLogs = async (filtered: any[]) => {
-    const t0 = Date.now();
+    if (!filtered.length) return;
+    const t0 = onDecodeStats ? Date.now() : 0;
 
-    for (const log of filtered) {
-      normalizeLog(log, true);
+    for (let i = 0; i < filtered.length; i++) {
+      normalizeLog(filtered[i], true);
     }
 
-    const transformedLogs = await transformBatchFn(filtered);
+    const transformedLogs = batchDecoder
+      ? await batchDecoder(filtered)
+      : filtered.map((log: any) => transformLog(log));
 
-    const transformedPair = filtered.map((log: any, idx: number) => ({ raw: log, transformed: transformedLogs[idx] }));
-    const decodeTime = Date.now() - t0;
-    if (onDecodeStats && filtered.length > 0) onDecodeStats({ batchSize: filtered.length, decodeTime, itemsDecoded: filtered.length });
+    if (onDecodeStats) onDecodeStats({ batchSize: filtered.length, decodeTime: Date.now() - t0, itemsDecoded: filtered.length });
 
-    if (processor) await processor(transformedPair.map((i: any) => i.transformed));
+    if (processor) await processor(transformedLogs);
 
     if (options.collect !== false) {
-      safePush(allLogsPairs, transformedPair);
+      totalCollected += transformedLogs.length;
+      if (splitByAddress) {
+        for (let i = 0; i < filtered.length; i++) {
+          const idx = addressIndexMap[(filtered[i].source ?? filtered[i].address)?.toLowerCase?.()];
+          if (idx !== undefined) addressBuckets[idx].push(transformedLogs[i]);
+        }
+      } else {
+        safePush(collectedLogs, transformedLogs);
+      }
     }
   };
 
@@ -770,24 +788,10 @@ export async function getLogs(options: IndexerGetLogsOptions): Promise<any[]> {
 
   if (debugMode) {
     console.timeEnd(debugTimeKey);
-    debugLog("Logs pulled " + chain, address, allLogsPairs.length);
+    debugLog("Logs pulled " + chain, address, totalCollected);
   }
 
-  const splitByAddress = targets?.length && !flatten;
-  if (splitByAddress) {
-    const mapped: any[] = targets.map(() => []);
-    const indexMap: Record<string, number> = {};
-    targets.forEach((t, i) => (indexMap[t.toLowerCase()] = i));
-
-    allLogsPairs.forEach(({ raw, transformed }) => {
-      const idx = indexMap[(raw.source ?? raw.address)?.toLowerCase?.()];
-      if (idx === undefined) return; // ignore unknown sources
-      mapped[idx].push(transformed);
-    });
-    return mapped;
-  }
-
-  return allLogsPairs.map(i => i.transformed);
+  return splitByAddress ? addressBuckets : collectedLogs;
 
   async function getPartiallyIndexedLogs(breakBlock: number): Promise<any[]> {
     if (!Number.isSafeInteger(limit) || limit < 0 || !Number.isSafeInteger(initialOffset) || initialOffset < 0)

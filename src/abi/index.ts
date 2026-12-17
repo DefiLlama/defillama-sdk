@@ -278,11 +278,11 @@ export async function multiCall(params: MulticallOptions): Promise<any> {
 
   const flatResults = results.flat() as any[]
 
-  const failedQueries = flatResults.filter(r => !r.success)
-  if (failedQueries.length) {
-    // debugLog(`[chain: ${params.chain ?? "ethereum"}] [abi: ${params.abi}] Failed multicalls:`, failedQueries.map(r => r.input))
-    if (!params.permitFailure) {
-      (params as any).failedQueries = failedQueries;
+  if (!params.permitFailure) {
+    const failedQueries = flatResults.filter(r => !r.success)
+    if (failedQueries.length) {
+      // debugLog(`[chain: ${params.chain ?? "ethereum"}] [abi: ${params.abi}] Failed multicalls:`, failedQueries.map(r => r.input))
+      ;(params as any).failedQueries = failedQueries;
       (params as any).isMultiCallError = true
       throw formError(null, params)
     }
@@ -310,19 +310,26 @@ export async function multiCall(params: MulticallOptions): Promise<any> {
 // after the other. The legacy path splits a failed batch on its own, see multicall.ts
 async function makeMultiCallBatch(abi: any, calls: any[], chain: Chain, block: number | string | undefined, permitFailure: boolean): Promise<any[]> {
   if (permitFailure) {
-    const validCalls: any[] = []
-    const validIndices: number[] = []
     let hasInvalid = false
     for (let i = 0; i < calls.length; i++) {
-      if (isValidTarget(calls[i].contract, chain)) {
-        validCalls.push(calls[i])
-        validIndices.push(i)
-      } else {
+      if (!isValidTarget(calls[i].contract, chain)) {
         hasInvalid = true
+        break
       }
     }
     if (hasInvalid) {
-      const out = calls.map((call: any) => ({ input: { params: call.params, target: call.contract }, success: false, output: null }))
+      const validCalls: any[] = []
+      const validIndices: number[] = []
+      const out = new Array(calls.length)
+      for (let i = 0; i < calls.length; i++) {
+        const c = calls[i]
+        if (isValidTarget(c.contract, chain)) {
+          validCalls.push(c)
+          validIndices.push(i)
+        } else {
+          out[i] = { input: { params: c.params, target: c.contract }, success: false, output: null }
+        }
+      }
       if (validCalls.length) {
         const validResults = await makeMultiCallBatch(abi, validCalls, chain, block, false)
         for (let i = 0; i < validIndices.length; i++) out[validIndices[i]] = validResults[i]
@@ -346,6 +353,7 @@ async function makeMultiCallBatch(abi: any, calls: any[], chain: Chain, block: n
 }
 
 const cacheRulesByAbiString = new Map<string, RpcCallCacheRule | undefined>()
+const cacheRulesByAbiObject = new WeakMap<object, RpcCallCacheRule | undefined>()
 const RECENT_CALL_WINDOW = 2 * 60 * 60 // same window ChainApi uses to decide whether a timestamp needs a block
 
 // A call is recent when it reads the current state of the chain: it has no block, or it carries the timestamp of
@@ -361,13 +369,16 @@ function getCacheRule(params: { abi: any, block?: number | string, timestamp?: n
   if (!isRpcCallCacheEnabled()) return undefined
 
   const isStringAbi = typeof params.abi === 'string'
+  const isObjectAbi = !isStringAbi && params.abi !== null && typeof params.abi === 'object'
   let rule: RpcCallCacheRule | undefined
   if (isStringAbi && cacheRulesByAbiString.has(params.abi)) rule = cacheRulesByAbiString.get(params.abi)
+  else if (isObjectAbi && cacheRulesByAbiObject.has(params.abi)) rule = cacheRulesByAbiObject.get(params.abi)
   else {
     try {
       rule = getRpcCallCacheRule(resolveABI(params.abi))
     } catch (e) { } // a bad abi is reported by the call itself
     if (isStringAbi) cacheRulesByAbiString.set(params.abi, rule)
+    else if (isObjectAbi) cacheRulesByAbiObject.set(params.abi, rule)
   }
 
   if (rule && !isRpcCallCacheRuleActive(rule, { isRecent: isRecentCall(params) })) return undefined
@@ -412,11 +423,23 @@ async function cachedMultiCall(params: MulticallOptions) {
   const chain = params.chain ?? 'ethereum'
   const rule = getCacheRule(params)
 
-  const response: any = []
+  if (!rule) {
+    let allValid = true
+    for (let i = 0; i < params.contractCalls.length; i++) {
+      if (!isValidTarget(params.contractCalls[i].contract, params.chain)) {
+        allValid = false
+        break
+      }
+    }
+    if (allValid) return multiCall({ ...params, _skipRecordReads: true })
+  }
+
+  const response: any = new Array(params.contractCalls.length)
   const validCalls: any[] = []
   const validIndices: number[] = []
 
-  params.contractCalls.forEach((value: any, i: number) => {
+  for (let i = 0; i < params.contractCalls.length; i++) {
+    const value = params.contractCalls[i]
     if (!isValidTarget(value.contract, params.chain)) {
       response[i] = {
         input: { target: value.contract, params: value.params, },
@@ -424,20 +447,20 @@ async function cachedMultiCall(params: MulticallOptions) {
         success: false,
       }
       debugLog(params.abi, 'Bad target passed:', value.contract, 'skipping call and returning null output for this')
-      return;
+      continue;
     }
 
     validCalls.push(value)
     validIndices.push(i)
-  })
+  }
 
   if (!rule) {
     if (!validCalls.length) return { output: response }
     params.contractCalls = validCalls
     const { output } = await multiCall({ ...params, _skipRecordReads: true })
-    output.forEach((value: any, i: number) => {
-      response[validIndices[i]] = value
-    })
+    for (let i = 0; i < output.length; i++) {
+      response[validIndices[i]] = output[i]
+    }
     return { output: response }
   }
 
@@ -490,11 +513,13 @@ async function cachedMultiCall(params: MulticallOptions) {
     }), options)
   }
 
-  const failedQueries = response.filter((value: any) => !value.success)
-  if (failedQueries.length && !params.permitFailure) {
-    (params as any).failedQueries = failedQueries;
-    (params as any).isMultiCallError = true
-    throw formError(null, params)
+  if (!params.permitFailure) {
+    const failedQueries = response.filter((value: any) => !value.success)
+    if (failedQueries.length) {
+      (params as any).failedQueries = failedQueries;
+      (params as any).isMultiCallError = true
+      throw formError(null, params)
+    }
   }
 
   return { output: response }

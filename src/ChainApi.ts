@@ -287,58 +287,79 @@ export class ChainApi {
 
     await this._setBlockFromTimestamp()
 
-    if (tokensAndOwners2.length)
-      tokensAndOwners.push(...tokensAndOwners2[0].map((i: string, j: number) => [i, tokensAndOwners2[1][j]]) as any)
+    const pairs: [string, string][] = tokensAndOwners.slice()
 
-    if (token) tokens.push(token)
-
-    if (tokens.length) {
-      if (owner) owners.push(owner)
-      tokensAndOwners.push(...tokens.map(i => owners.map(j => [i, j])).flat() as any)
+    if (tokensAndOwners2.length) {
+      const [t2, o2] = tokensAndOwners2
+      for (let i = 0; i < t2.length; i++) pairs.push([t2[i], o2[i]])
     }
 
-    for (const [tokens, owner] of ownerTokens)
-      tokens.forEach((i: any) => tokensAndOwners.push([i, owner]))
-
-    if (skipDuplicates)
-      tokensAndOwners = getUniqueTokensAndOwners(tokensAndOwners, this.chain as string) as any
-    blacklistedOwners.push(nullAddress)  // skip nullAddress owners
-    const blacklistedOwnerSet = new Set(getUniqueAddresses(blacklistedOwners, this.chain as string))
-    const blacklistedTokenSet = new Set(getUniqueAddresses(blacklistedTokens, this.chain as string))
-
-    tokensAndOwners = tokensAndOwners.filter(i => !blacklistedTokenSet.has(i[0]) && !blacklistedOwnerSet.has(i[1]))
-
-    // only when summing: plain balance lookups expect the alias's own (ERC-20 decimals) value back
-    const nativeAlias = nativeTokenAliases[this.chain as string]
-    if (skipDuplicates && nativeAlias)
-      tokensAndOwners = getUniqueTokensAndOwners(tokensAndOwners.map(([t, o]) => [t === nativeAlias ? nullAddress : t, o]), this.chain as string) as any
-
-    const tokenBalances = [] as [token: string, balance: string][]
-    const erc20TokensResponseIndex = [] as number[]
-    const ethBalanceResponseIndex = [] as number[]
-    const erc20TokensAndOwners = [] as any
-    const ethBalOwners = [] as string[]
-
-    tokensAndOwners.forEach((i, j) => {
-      if (i[0] !== nullAddress) {
-        erc20TokensAndOwners.push(i)
-        erc20TokensResponseIndex.push(j)
-      } else {
-        ethBalOwners.push(i[1])
-        ethBalanceResponseIndex.push(j)
+    const tokenList = token ? [...tokens, token] : tokens
+    if (tokenList.length) {
+      const ownerList = owner ? [...owners, owner] : owners
+      for (let i = 0; i < tokenList.length; i++) {
+        const t = tokenList[i]
+        for (let j = 0; j < ownerList.length; j++) pairs.push([t, ownerList[j]])
       }
-    })
+    }
+
+    for (const [oTokens, oOwner] of ownerTokens) {
+      for (let i = 0; i < oTokens.length; i++) pairs.push([oTokens[i], oOwner])
+    }
+
+    const chainStr = this.chain as string
+    const isTron = chainStr === 'tron'
+    const normAddr = (addr: string) => isTron && addr.includes('T') ? addr : addr.toLowerCase()
+
+    const blacklistedOwnerSet = new Set(getUniqueAddresses([...blacklistedOwners, nullAddress], chainStr))
+    const blacklistedTokenSet = new Set(getUniqueAddresses(blacklistedTokens, chainStr))
+    const nativeAlias = skipDuplicates ? nativeTokenAliases[chainStr] : undefined
+
+    const tokenBalances: [token: string, balance: string][] = []
+    const erc20TokensResponseIndex: number[] = []
+    const ethBalanceResponseIndex: number[] = []
+    const erc20TokensAndOwners: [string, string][] = []
+    const ethBalOwners: string[] = []
+    const seenPairs = skipDuplicates ? new Set<string>() : undefined
+
+    let outIdx = 0
+    for (let i = 0; i < pairs.length; i++) {
+      let [t, o] = pairs[i]
+      const normT = normAddr(t)
+      const normO = normAddr(o)
+      if (skipDuplicates) {
+        t = normT
+        o = normO
+      }
+      if (blacklistedTokenSet.has(normT) || blacklistedOwnerSet.has(normO)) continue
+      if (nativeAlias && t === nativeAlias) t = nullAddress
+      if (seenPairs) {
+        const pairKey = `${t}~${o}`
+        if (seenPairs.has(pairKey)) continue
+        seenPairs.add(pairKey)
+      }
+      if (t !== nullAddress) {
+        erc20TokensAndOwners.push([t, o])
+        erc20TokensResponseIndex.push(outIdx)
+      } else {
+        ethBalOwners.push(o)
+        ethBalanceResponseIndex.push(outIdx)
+      }
+      outIdx++
+    }
 
     this.addStat('sumTokens', erc20TokensAndOwners.length + ethBalOwners.length, true)
 
     const [bals, ethRes] = await Promise.all([
-      this.multiCall({
-        calls: erc20TokensAndOwners.map(([token, owner]: any) => ({ target: token, params: [owner] })),
-        abi: 'erc20:balanceOf',
-        permitFailure,
-      }),
+      erc20TokensAndOwners.length
+        ? this.multiCall({
+          calls: erc20TokensAndOwners.map(([t, o]) => ({ target: t, params: [o] })),
+          abi: 'erc20:balanceOf',
+          permitFailure,
+        })
+        : Promise.resolve([]),
       ethBalOwners.length
-        ? getBalances({ chain: this.chain as string, targets: ethBalOwners, block: this.block as number, permitFailure })
+        ? getBalances({ chain: chainStr, targets: ethBalOwners, block: this.block as number, permitFailure })
         : Promise.resolve(null),
     ])
     bals.forEach((i: any, j: number) => {
@@ -427,13 +448,6 @@ export class ChainApi {
 }
 
 export default ChainApi
-
-function getUniqueTokensAndOwners(toa: string[][], chain?: string): string[][] {
-  if (!toa.length) return []
-  const mergedToa = toa.map(i => i.join('~'))
-  const uniqueMerged = getUniqueAddresses(mergedToa, chain)
-  return uniqueMerged.map(i => i.split('~'))
-}
 
 export function getDebugStats() {
   return callStatsByProject

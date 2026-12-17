@@ -2,11 +2,19 @@
 
 
 import axios, { AxiosError } from "axios";
+import http from "http";
+import https from "https";
 import * as ethers from 'ethers'
 import * as TronAddressFormatter from 'tron-format-address'
 import type { Balances, StringNumber, Address } from "../types";
 import { ENV_CONSTANTS, getBoolEnvValue } from "./env";
 import crypto from 'crypto';
+
+const sharedHttpAgent = new http.Agent({ keepAlive: true, maxSockets: 64, maxFreeSockets: 16 });
+const sharedHttpsAgent = new https.Agent({ keepAlive: true, maxSockets: 64, maxFreeSockets: 16 });
+const MAX_TRON_ADDR_CACHE = 10_000;
+const tronToEvmCache = new Map<string, string>();
+const evmToTronCache = new Map<string, string>();
 
 
 export function convertToBigInt(value: any) {
@@ -315,22 +323,36 @@ export function formError(e: any, errorParams: any = {}): Error {
 }
 
 export async function fetchJson(url: string, params: any = {}) {
-  const res = await axios(url, params).catch(e => { throw formError(e) })
+  const res = await axios(url, { httpAgent: sharedHttpAgent, httpsAgent: sharedHttpsAgent, ...params }).catch(e => { throw formError(e) })
   return res.data
 }
 
 export async function postJson(url: string, data: any = {}, params: any = {}) {
-  const res = await axios.post(url, data, params).catch(e => { throw formError(e) })
+  const res = await axios.post(url, data, { httpAgent: sharedHttpAgent, httpsAgent: sharedHttpsAgent, ...params }).catch(e => { throw formError(e) })
   return res.data
 }
 
 export function tronToEvmAddress(address: string) {
-  if (!address.startsWith('0x')) return TronAddressFormatter.toHex(address)
+  if (!address.startsWith('0x')) {
+    const cached = tronToEvmCache.get(address)
+    if (cached !== undefined) return cached
+    const converted = TronAddressFormatter.toHex(address)
+    if (tronToEvmCache.size >= MAX_TRON_ADDR_CACHE) tronToEvmCache.clear()
+    tronToEvmCache.set(address, converted)
+    return converted
+  }
   return address
 }
 
 export function evmToTronAddress(address: string) {
-  if (address.startsWith('0x')) return TronAddressFormatter.fromHex(address)
+  if (address.startsWith('0x')) {
+    const cached = evmToTronCache.get(address)
+    if (cached !== undefined) return cached
+    const converted = TronAddressFormatter.fromHex(address)
+    if (evmToTronCache.size >= MAX_TRON_ADDR_CACHE) evmToTronCache.clear()
+    evmToTronCache.set(address, converted)
+    return converted
+  }
   return address
 }
 

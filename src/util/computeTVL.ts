@@ -87,13 +87,25 @@ async function updatePriceCache(keys: string[], timestamp?: number) {
     "confidence": 1
   }
 
-  const missingKeys = keys.filter(key => !pricesCache[key.toLowerCase()])
+  const seenMissing = new Set<string>()
+  const missingKeys: string[] = []
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i]
+    const lower = key.toLowerCase()
+    if (!pricesCache[lower] && !seenMissing.has(lower)) {
+      seenMissing.add(lower)
+      missingKeys.push(key)
+    }
+  }
+  if (!missingKeys.length) return;
 
   const coins = await getPrices(missingKeys, timestamp ?? "now")
   for (const [token, data] of Object.entries(coins)) {
     pricesCache[token.toLowerCase()] = data
   }
-  missingKeys.map(i => i.toLowerCase()).filter(i => !pricesCache[i]).forEach(i => pricesCache[i] = {})
+  for (const lower of seenMissing) {
+    if (!pricesCache[lower]) pricesCache[lower] = {}
+  }
 }
 
 function getPriceCache(timestamp?: number) {
