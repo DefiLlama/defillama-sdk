@@ -297,7 +297,7 @@ export async function getLogs(
       for (let cur = fromBlock; cur <= toBlock; cur += maxBlockRange) {
         const end = Math.min(cur + maxBlockRange - 1, toBlock);
         const { output } = await getLogsV1({ chain, target: target!, topic: topic as string, keys, topics, fromBlock: cur, toBlock: end });
-        chunks.push(...output);
+        for (let i = 0; i < output.length; i++) chunks.push(output[i]);
       }
       return chunks;
     }
