@@ -661,8 +661,9 @@ export async function getTokenSupply({ chain = 'solana', token, commitment }: Ch
   return { amount: String(value.amount), decimals: Number(value.decimals), uiAmount: Number(value.uiAmount ?? value.uiAmountString ?? 0), uiAmountString: value.uiAmountString }
 }
 
-function supplyFromMint(mint: MintAccount): TokenSupply {
-  const uiAmount = Number(mint.supply) / 10 ** mint.decimals
+// `multiplier` is the Token-2022 ScaledUiAmount multiplier, which getTokenSupply applies to uiAmount
+function supplyFromMint(mint: MintAccount, multiplier = 1): TokenSupply {
+  const uiAmount = Number(mint.supply) / 10 ** mint.decimals * multiplier
   return { amount: mint.supply, decimals: mint.decimals, uiAmount, uiAmountString: String(uiAmount) }
 }
 
@@ -688,7 +689,7 @@ export async function getTokenSupplies({ chain = 'solana', tokens, commitment, c
   return Promise.all(buffers.map(async (buf, i) => {
     if (buf) {
       try {
-        return supplyFromMint(decodeMintAccount(buf))
+        return supplyFromMint(decodeMintAccount(buf), readScaledUiMultiplier(buf))
       } catch (e: any) {
         debugLog(`[chains.svm] ${chain} mint ${tokens[i]} failed to decode (${e?.message}), falling back to getTokenSupply`)
       }
