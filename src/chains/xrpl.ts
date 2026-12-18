@@ -33,6 +33,7 @@ export const DEFAULT_ENDPOINTS: string[] = [
   'https://xrplcluster.com',
   'https://s1.ripple.com:51234',
   'https://s2.ripple.com:51234',
+  'https://light.challenger.sh',
 ]
 
 /** Seconds between the unix epoch and the ripple epoch (2000-01-01T00:00:00Z). */
