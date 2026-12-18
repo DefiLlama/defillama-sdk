@@ -1,6 +1,6 @@
 {
   "name": "@defillama/sdk",
-  "version": "5.0.255",
+  "version": "5.0.256",
   "description": "SDK for calculating TVL",
   "main": "build/index.js",
   "scripts": {
