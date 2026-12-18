@@ -243,33 +243,48 @@ export function getTempLocalCache({ file, defaultData = {}, clearAfter = ONE_WEE
   process.on('SIGTERM', _save)
   process.on('SIGINT', _save)
 
+  let isSavingAsync = false
+
   if (returnWithSaveFunction) {
     return {
       data: fileData.data,
-      saveCacheFile: () => saveCache(true)
+      saveCacheFile: saveCacheAsync
     }
   }
 
   return fileData.data
 
-  function _save() {
-    saveCache(false);
+  function serializeCache() {
+    return JSON.stringify(fileData, (_key, value) => value instanceof Promise ? undefined : value)
   }
 
-  function saveCache(skipCacheFlagCheck = false) {
+  function _save() {
+    saveCacheSync();
+  }
 
-    if (!skipCacheFlagCheck) {
-      if (saveCacheFlag) return;
-      saveCacheFlag = true;
-    }
+  function saveCacheSync() {
+    if (saveCacheFlag) return;
+    saveCacheFlag = true;
 
     try {
       // debugLog('Saving cache to file:', filePath)
-      _fs.writeFileSync(filePath, JSON.stringify(fileData, (_key, value) => value instanceof Promise ? undefined : value))
+      _fs.writeFileSync(filePath, serializeCache())
     } catch (error) {
       try { debugLog('Error saving cache:', error?.toString()) }
       catch (error) { }
     }
+  }
+
+  function saveCacheAsync() {
+    if (isSavingAsync) return;
+    isSavingAsync = true;
+    createSubPath(path.dirname(filePath))
+      .then(() => fs.writeFile(filePath, serializeCache()))
+      .catch((error: any) => {
+        try { debugLog('Error saving cache:', error?.toString()) }
+        catch (_e) { }
+      })
+      .finally(() => { isSavingAsync = false })
   }
 }
 

@@ -279,12 +279,25 @@ export async function readRpcCallCache(chain: string, rule: RpcCallCacheRule, ca
     const errorEnabled = isRpcCallCacheErrorEnabled()
     const keys = calls.map(call => getRpcCallCacheKey(chain, rule, call))
     await runCommands(redis, async () => {
-      for (let i = 0; i < keys.length; i += REDIS_CHUNK_SIZE) {
-        const replies = await redis.mGet(keys.slice(i, i + REDIS_CHUNK_SIZE))
+      if (keys.length <= REDIS_CHUNK_SIZE) {
+        const replies = await redis.mGet(keys)
         replies.forEach((reply: any, j: number) => {
-          entries[i + j] = parseEntry(reply, options.isRecent, emptyEnabled, errorEnabled)
+          entries[j] = parseEntry(reply, options.isRecent, emptyEnabled, errorEnabled)
         })
+        return
       }
+      const chunkPromises: Promise<void>[] = []
+      for (let i = 0; i < keys.length; i += REDIS_CHUNK_SIZE) {
+        const offset = i
+        chunkPromises.push(
+          redis.mGet(keys.slice(offset, offset + REDIS_CHUNK_SIZE)).then((replies: any[]) => {
+            replies.forEach((reply: any, j: number) => {
+              entries[offset + j] = parseEntry(reply, options.isRecent, emptyEnabled, errorEnabled)
+            })
+          })
+        )
+      }
+      await Promise.all(chunkPromises)
     })
   } catch (error) {
     onRedisError(error)
@@ -324,6 +337,11 @@ function getWrite(rule: RpcCallCacheRule, entry: RpcCallCacheWrite, isRecent: bo
 
 // stores call results and contract level failures (never rpc failures, the caller must not pass those). Never throws
 export async function writeRpcCallCache(chain: string, rule: RpcCallCacheRule, entries: RpcCallCacheWrite[], options: RpcCallCacheOptions): Promise<void> {
+  if (!entries.length) return;
+  if (!isRpcCallCacheRuleActive(rule, options)) return;
+  const redis = await getClient()
+  if (!redis) return;
+
   const now = Math.floor(Date.now() / 1000)
   const emptyEnabled = isRpcCallCacheEmptyEnabled()
   const errorEnabled = isRpcCallCacheErrorEnabled()
@@ -333,18 +351,25 @@ export async function writeRpcCallCache(chain: string, rule: RpcCallCacheRule, e
     if (write) writes.push({ key: getRpcCallCacheKey(chain, rule, entry), ...write })
   })
   if (!writes.length) return;
-  const redis = await getClient()
-  if (!redis) return;
 
   try {
     await runCommands(redis, async () => {
-      for (let i = 0; i < writes.length; i += REDIS_CHUNK_SIZE) {
+      const execChunk = (slice: { key: string, value: string, ttl: number }[]) => {
         const pipeline = redis.multi()
-        writes.slice(i, i + REDIS_CHUNK_SIZE).forEach(write => {
+        slice.forEach(write => {
           pipeline.set(write.key, write.value, { EX: write.ttl })
         })
-        await pipeline.execAsPipeline()
+        return pipeline.execAsPipeline()
       }
+      if (writes.length <= REDIS_CHUNK_SIZE) {
+        await execChunk(writes)
+        return
+      }
+      const chunkPromises: Promise<any>[] = []
+      for (let i = 0; i < writes.length; i += REDIS_CHUNK_SIZE) {
+        chunkPromises.push(execChunk(writes.slice(i, i + REDIS_CHUNK_SIZE)))
+      }
+      await Promise.all(chunkPromises)
     })
     rpcCallCacheStats.writes += writes.length
   } catch (error) {

@@ -11,31 +11,26 @@ export default async function runInPromisePool(params: {
 }) {
 
   const errors: any[] = []
-  const { results, } = await PromisePool
+  const flatResults = new Array(params.items.length)
+  await PromisePool
     .withConcurrency(params.concurrency)
     .for(params.items)
-    .process(async (item, i) => {
+    .process(async (item, i, pool) => {
       try {
-        if (errors.length && !params.permitFailure)
-          throw new Error('Aborting, previous errors in promise pool')
+        if (errors.length && !params.permitFailure) {
+          pool.stop()
+          return
+        }
 
-        const res = await params.processor(item, i)
-        return [res, i]
-
-
+        flatResults[i] = await params.processor(item, i)
       } catch (e) {
-
         errors.push(e)
-        return [undefined, i]
-
+        if (!params.permitFailure) pool.stop()
       }
     })
 
   if (errors.length && !params.permitFailure)
     throw formError(null, { promisePoolErrors: errors })
-
-  // Preserve order of results
-  const flatResults = results.sort((a, b) => a[1] - b[1]).map((i => i[0])) as any[]
 
   if (params.withMetadata) return { results: flatResults, errors } as any
 

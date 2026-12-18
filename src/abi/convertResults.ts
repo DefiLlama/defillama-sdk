@@ -37,6 +37,19 @@ export default function (results: ethers.Result, { functionABI, chain }: { funct
   if (isNumberOrBigNumber(results))
     return results.toString();
 
+  // fast path for single non-tuple output (uint256, address, string, bool, bytes32, address[], etc.)
+  if (Array.isArray(results) && results.length === 1) {
+    const outputs = functionABI?.outputs
+    const outDef = outputs && outputs.length === 1 ? outputs[0] : undefined
+    if (!outDef || (outDef.type !== "tuple" && outDef.type !== "tuple[]")) {
+      let val = results[0]
+      if (isNumberOrBigNumber(val)) return val.toString()
+      if (chain === 'tron' && outDef?.type === 'address' && typeof val === 'string') return evmToTronAddress(val)
+      if (val !== null && typeof val === "object") return stringifyBigNumbers(val)
+      return val
+    }
+  }
+
   const response = stringifyBigNumbers(results)
 
   if (functionABI && functionABI.outputs) {

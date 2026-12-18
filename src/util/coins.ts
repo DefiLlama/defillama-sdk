@@ -89,6 +89,7 @@ const priceCacheAll: { [timestamp: string]: { [PK: string]: any } } = {
 };
 
 const mcapCacheAll: { [timestamp: string]: { [PK: string]: any } } = {};
+const inflightCoins = new Map<string, Promise<void>>();
 
 export async function getPrices(readKeys: string[], timestamp: number | "now"): Promise<{ [address: string]: CoinsApiData }> {
   return getPricesData(readKeys, timestamp, "price") as any
@@ -116,22 +117,40 @@ async function getPricesData(
   const priceCache = cacheAllObject[timestampString] || {};
   if (!cacheAllObject[timestampString]) cacheAllObject[timestampString] = priceCache
 
-  // read data from cache where possible
-  readKeys = readKeys.filter((PK: string) => {
-    const pkNormalized = PK.toLowerCase()
-    let pkData = priceCache[pkNormalized]
+  // map each normalized key to all caller-provided casing variants so deduped fetches populate every caller key
+  const originalsByNorm = new Map<string, string[]>();
+  const toFetch: string[] = [];
+  const toWait = new Set<Promise<void>>();
+  const waitedNorms: string[] = [];
+
+  for (const PK of readKeys) {
+    const pkNormalized = PK.toLowerCase();
+    const pkData = priceCache[pkNormalized];
     if (pkData) {
       aggregatedRes[PK] = { ...pkData, PK };
-      return false;
+      continue;
     }
-    return true;
-  });
+    const existing = originalsByNorm.get(pkNormalized);
+    if (existing) {
+      existing.push(PK);
+      continue;
+    }
+    originalsByNorm.set(pkNormalized, [PK]);
+    const inflightKey = `${dataType}:${timestampString}:${pkNormalized}`;
+    const pending = inflightCoins.get(inflightKey);
+    if (pending) {
+      toWait.add(pending);
+      waitedNorms.push(pkNormalized);
+    } else {
+      toFetch.push(PK);
+    }
+  }
 
-  const bodies = getBodies(readKeys, timestamp);
-  await runInPromisePool({
+  const bodies = getBodies(toFetch, timestamp);
+  const fetchPromise = bodies.length ? runInPromisePool({
     items: bodies,
     concurrency: 10,
-    processor: async (body: any,) => {
+    processor: async (body: any) => {
       if (!body.coins.length) return;
       const res = await fetchWithProFallback(body, subRoute);
       const data = dataType === "price" ? res.data.coins : res.data
@@ -141,13 +160,44 @@ async function getPricesData(
         priceCache[pkNormalized] = value
       })
 
-      body.coins.forEach((PK: any) => {
+      body.coins.forEach((PK: string) => {
         const pkNormalized = PK.toLowerCase()
         const coinData = priceCache[pkNormalized]
-        if (coinData) aggregatedRes[PK] = { ...coinData, PK }
+        if (coinData) {
+          for (const orig of originalsByNorm.get(pkNormalized) ?? [PK]) {
+            aggregatedRes[orig] = { ...coinData, PK: orig }
+          }
+        }
       })
     },
-  });
+  }) : undefined;
+
+  if (fetchPromise) {
+    const trackedKeys = toFetch.map(PK => `${dataType}:${timestampString}:${PK.toLowerCase()}`);
+    // Preserve rejection so concurrent waiters rethrow the same failure instead of caching empty/unpriced results
+    const shared = fetchPromise.then(() => undefined);
+    shared.catch(() => {}); // prevent unhandledRejection if no concurrent waiter awaits `shared`
+    for (const k of trackedKeys) inflightCoins.set(k, shared);
+    try {
+      await fetchPromise;
+    } finally {
+      for (const k of trackedKeys) {
+        if (inflightCoins.get(k) === shared) inflightCoins.delete(k);
+      }
+    }
+  }
+
+  if (toWait.size) {
+    await Promise.all(toWait);
+    for (const pkNormalized of waitedNorms) {
+      const coinData = priceCache[pkNormalized];
+      if (coinData) {
+        for (const orig of originalsByNorm.get(pkNormalized) ?? []) {
+          aggregatedRes[orig] = { ...coinData, PK: orig };
+        }
+      }
+    }
+  }
 
   return aggregatedRes;
 }

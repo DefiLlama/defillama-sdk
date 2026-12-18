@@ -26,6 +26,11 @@ export function getBufferedToBlock(toBlock: number, head?: number, buffer = BLOC
   return Math.min(buffered, Math.max(toBlock, head));
 }
 
+export function getCacheBuffer(requestedSpan: number, maxBlockRange?: number, buffer = BLOCK_BUFFER): number {
+  if (!maxBlockRange) return buffer;
+  return Math.max(0, Math.min(buffer, Math.floor((maxBlockRange - requestedSpan) / 2)));
+}
+
 /* -------------------------------------------------------------------------- */
 /*                                   Types                                    */
 /* -------------------------------------------------------------------------- */
@@ -111,12 +116,33 @@ export async function getLogs(
 
   if (!debugMode) debugMode = DEBUG_LEVEL2 && !!ENV_CONSTANTS.GET_LOGS_DEBUG;
 
+  /* ------------------------ Multi-target parallel ------------------------- */
+
+  if (targets?.length) {
+    const baseOpts = { ...options, fromBlock, toBlock, skipIndexer: !indexerFillsCache, flatten: true };
+    delete baseOpts.targets;
+
+    const jobs = targets.map((address, idx) => ({ idx, address }));
+
+    const proc = async (job: { idx: number; address: Address }) => {
+      const logs = await getLogs({ ...baseOpts, target: job.address });
+      return { idx: job.idx, logs };
+    };
+
+    const results = await runInPromisePool({ items: jobs, concurrency: 5, processor: proc });
+
+    const ordered: any[][] = new Array(targets.length);
+    for (const { idx, logs } of results) ordered[idx] = logs;
+
+    return flatten ? ordered.flat() : ordered;
+  }
+
   /* ----------------------- Split by maxBlockRange ------------------------- */
 
-  const blockRange = toBlock - fromBlock;
+  const blockCount = toBlock - fromBlock + 1;
   // When caching to cloud for a single target, keep the whole range intact so _getCache() runs once
   // and only uncached gaps are split by maxBlockRange inside fetchLogs().
-  if (maxBlockRange && blockRange > maxBlockRange && (!cacheInCloud || skipCache || targets?.length)) {
+  if (maxBlockRange && blockCount > maxBlockRange && (!cacheInCloud || skipCache)) {
     const results: any[][] = [];
     for (
       let currentFromBlock = fromBlock;
@@ -137,27 +163,6 @@ export async function getLogs(
     return flatten ? results.flat() : results;
   }
 
-  /* ------------------------ Multi-target parallel ------------------------- */
-
-  if (targets?.length) {
-    const baseOpts = { ...options, fromBlock, toBlock, skipIndexer: !indexerFillsCache };
-    delete baseOpts.targets;
-
-    const jobs = targets.map((address, idx) => ({ idx, address }));
-
-    const proc = async (job: { idx: number; address: Address }) => {
-      const logs = await getLogs({ ...baseOpts, target: job.address });
-      return { idx: job.idx, logs };
-    };
-
-    const results = await runInPromisePool({ items: jobs, concurrency: 5, processor: proc });
-
-    const ordered: any[][] = new Array(targets.length);
-    for (const { idx, logs } of results) ordered[idx] = logs;
-
-    return flatten ? ordered.flat() : ordered;
-  }
-
   /* ----------------------------- RPC fallback ----------------------------- */
 
   if (chain === "tron") target = tronToEvmAddress(target!);
@@ -174,25 +179,24 @@ export async function getLogs(
     const firstCache = caches[0];
     const lastCache = caches[caches.length - 1];
 
-    for (const c of caches) {
-      const { fromBlock: cStart, toBlock: cEnd } = c.metadata;
+    if (_to < firstCache.metadata.fromBlock || _from > lastCache.metadata.toBlock) {
+      await addLogsToCache(_from, _to);
+    } else {
+      for (const c of caches) {
+        const { fromBlock: cStart, toBlock: cEnd } = c.metadata;
 
-      if (_to < firstCache.metadata.fromBlock || _from > lastCache.metadata.toBlock) {
-        await addLogsToCache(_from, _to);
-        break;
-      }
-
-      if (_from >= cEnd) continue;
-      if (_from <= cStart) {
-        await addLogsToCache(_from, Math.min(_to, cStart - 1));
-      }
-      if (_to <= cEnd) {
+        if (_from >= cEnd) continue;
+        if (_from <= cStart) {
+          await addLogsToCache(_from, Math.min(_to, cStart - 1));
+        }
+        if (_to <= cEnd) {
+          _from = cEnd;
+          break;
+        }
         _from = cEnd;
-        break;
       }
-      _from = cEnd;
+      if (_from < _to) await addLogsToCache(_from, _to);
     }
-    if (_from < _to) await addLogsToCache(_from, _to);
   }
 
   /* ---------------------------- Return result ----------------------------- */
@@ -226,14 +230,16 @@ export async function getLogs(
     if (debugMode) debugLog("adding logs to cache:", fromBlock, toBlock);
 
     if (fromBlock > toBlock) return;
-    fromBlock = Math.max(fromBlock - BLOCK_BUFFER, 0); // avoid negative block
+
+    const buffer = getCacheBuffer(toBlock - fromBlock + 1, maxBlockRange);
+    fromBlock = Math.max(fromBlock - buffer, 0); // avoid negative block
 
     // the forward buffer must not run past the chain head. Several RPCs reject a range that ends
     // beyond their latest block outright, and since every RPC in the pool rejects it the whole call
     // fails. If the head cannot be read (halted chain, provider error) keep the previous behaviour.
     let head: number | undefined
     try { head = await getBlockNumber(chain) } catch (e) { }
-    toBlock = getBufferedToBlock(toBlock, head);
+    toBlock = getBufferedToBlock(toBlock, head, buffer);
 
     if (debugMode) console.time(dbgKey);
 
@@ -247,15 +253,35 @@ export async function getLogs(
     caches.push({ logs: newLogs, metadata: { fromBlock, toBlock } });
     caches.sort((a, b) => a.metadata.fromBlock - b.metadata.fromBlock);
 
-    // merge overlapping ranges
+    // merge overlapping or adjacent ranges
     const merged: logCache[] = [caches[0]];
-    caches.slice(1).forEach((c) => {
+    for (let i = 1; i < caches.length; i++) {
+      const c = caches[i];
       const last = merged[merged.length - 1];
-      if (last.metadata.toBlock + 1 >= c.metadata.fromBlock) {
+      if (last.metadata.toBlock + 1 === c.metadata.fromBlock) {
+        // strictly adjacent ranges cannot share blocks: validate and append in O(|c.logs|) instead of O(N) Set dedup
+        for (let j = 0; j < c.logs.length; j++) {
+          const item = c.logs[j];
+          if (
+            !(
+              Object.prototype.hasOwnProperty.call(item, "logIndex") ||
+              Object.prototype.hasOwnProperty.call(item, "index")
+            ) ||
+            !Object.prototype.hasOwnProperty.call(item, "transactionHash")
+          ) {
+            debugLog("Missing crucial field", item);
+            throw new Error("Missing crucial field: logIndex/index");
+          }
+          last.logs.push(item);
+        }
+        last.metadata.toBlock = c.metadata.toBlock;
+      } else if (last.metadata.toBlock >= c.metadata.fromBlock) {
         last.metadata.toBlock = Math.max(last.metadata.toBlock, c.metadata.toBlock);
         last.logs = dedupLogs(last.logs, c.logs);
-      } else merged.push(c);
-    });
+      } else {
+        merged.push(c);
+      }
+    }
     caches = merged;
 
     if (!skipCache) {
@@ -292,7 +318,7 @@ export async function getLogs(
         if (onlyIndexer) throw e;
       }
     }
-    if (maxBlockRange && (toBlock - fromBlock) > maxBlockRange) {
+    if (maxBlockRange && (toBlock - fromBlock + 1) > maxBlockRange) {
       const chunks: EventLog[] = [];
       for (let cur = fromBlock; cur <= toBlock; cur += maxBlockRange) {
         const end = Math.min(cur + maxBlockRange - 1, toBlock);
@@ -416,10 +442,46 @@ export function trimCachesForStorage(caches: logCache[], maxLogs = 200_000): log
   })
 }
 
+const filterTopicCache = new Map<string, string>();
+const eventInterfaceStrCache = new Map<string, { iface: Interface; event: EventFragment | null }>();
+const eventInterfaceObjCache = new WeakMap<object, { iface: Interface; event: EventFragment | null }>();
+
+function getCachedEventInterface(eventAbi: string | any): { iface: Interface; event: EventFragment | null } {
+  if (typeof eventAbi === "string") {
+    let cached = eventInterfaceStrCache.get(eventAbi);
+    if (!cached) {
+      const iface = new Interface([eventAbi]);
+      const event = (iface.fragments.find(f => f.type === "event") as EventFragment) ?? null;
+      cached = { iface, event };
+      if (eventInterfaceStrCache.size >= 5000) eventInterfaceStrCache.clear();
+      eventInterfaceStrCache.set(eventAbi, cached);
+    }
+    return cached;
+  }
+  if (eventAbi && typeof eventAbi === "object") {
+    let cached = eventInterfaceObjCache.get(eventAbi);
+    if (!cached) {
+      const iface = new Interface([eventAbi]);
+      const event = (iface.fragments.find(f => f.type === "event") as EventFragment) ?? null;
+      cached = { iface, event };
+      eventInterfaceObjCache.set(eventAbi, cached);
+    }
+    return cached;
+  }
+  const iface = new Interface([eventAbi]);
+  const event = (iface.fragments.find(f => f.type === "event") as EventFragment) ?? null;
+  return { iface, event };
+}
+
 export function toFilterTopic(topic: string): string {
   if (topic.startsWith("0x")) return topic;
+  const cached = filterTopicCache.get(topic);
+  if (cached) return cached;
   const fragment = EventFragment.from(topic);
-  return id(fragment.format());
+  const hashed = id(fragment.format());
+  if (filterTopicCache.size >= 5000) filterTopicCache.clear();
+  filterTopicCache.set(topic, hashed);
+  return hashed;
 }
 
 export type logCache = {
@@ -511,15 +573,14 @@ export async function getLogParams(
   let iface: Interface | undefined;
   let event: EventFragment | null = null;
   if (eventAbi) {
-    iface = new Interface([eventAbi]);
-    const fragments = iface.fragments.filter(f => f.type === 'event');
-    if (fragments.length > 0) {
-      event = fragments[0] as EventFragment;
-    }
+    const cached = getCachedEventInterface(eventAbi);
+    iface = cached.iface;
+    event = cached.event;
   }
 
   if (!topics?.length) {
     if (topic) topic = toFilterTopic(topic);
+    else if (event) topic = event.topicHash;
     else if (eventAbi) topic = toFilterTopic(eventAbi);
     else
       throw new Error("eventAbi | topic | topics are required");

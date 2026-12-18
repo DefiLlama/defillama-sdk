@@ -8,6 +8,10 @@ import type { Balances, StringNumber, Address } from "../types";
 import { ENV_CONSTANTS, getBoolEnvValue } from "./env";
 import crypto from 'crypto';
 
+const MAX_TRON_ADDR_CACHE = 10_000;
+const tronToEvmCache = new Map<string, string>();
+const evmToTronCache = new Map<string, string>();
+
 
 export function convertToBigInt(value: any) {
   const balance = value
@@ -325,12 +329,26 @@ export async function postJson(url: string, data: any = {}, params: any = {}) {
 }
 
 export function tronToEvmAddress(address: string) {
-  if (!address.startsWith('0x')) return TronAddressFormatter.toHex(address)
+  if (!address.startsWith('0x')) {
+    const cached = tronToEvmCache.get(address)
+    if (cached !== undefined) return cached
+    const converted = TronAddressFormatter.toHex(address)
+    if (tronToEvmCache.size >= MAX_TRON_ADDR_CACHE) tronToEvmCache.clear()
+    tronToEvmCache.set(address, converted)
+    return converted
+  }
   return address
 }
 
 export function evmToTronAddress(address: string) {
-  if (address.startsWith('0x')) return TronAddressFormatter.fromHex(address)
+  if (address.startsWith('0x')) {
+    const cached = evmToTronCache.get(address)
+    if (cached !== undefined) return cached
+    const converted = TronAddressFormatter.fromHex(address)
+    if (evmToTronCache.size >= MAX_TRON_ADDR_CACHE) evmToTronCache.clear()
+    evmToTronCache.set(address, converted)
+    return converted
+  }
   return address
 }
 

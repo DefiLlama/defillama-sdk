@@ -100,7 +100,17 @@ export async function queryClickhouse<T = any>(
 }
 
 function parseJsonEachRow<T>(text: string): T[] {
-  return text.split("\n").filter(line => line.trim()).map(line => JSON.parse(line) as T);
+  const rows: T[] = [];
+  let start = 0;
+  const len = text.length;
+  while (start < len) {
+    let end = text.indexOf("\n", start);
+    if (end === -1) end = len;
+    const line = text.slice(start, end).trim();
+    if (line.length > 0) rows.push(JSON.parse(line) as T);
+    start = end + 1;
+  }
+  return rows;
 }
 
 /** Gateway-oriented name; queryClickhouse remains available for existing consumers. */

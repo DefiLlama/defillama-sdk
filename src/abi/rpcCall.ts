@@ -1,11 +1,8 @@
 import { ethers } from "ethers"
-import { once, EventEmitter } from 'events'
 import { DEBUG_ENABLED, debugLog } from "../util/debugLog"
 import { getMaxParallelRequests } from "../util/env"
 
 const COUNTERS: Record<string, Counter> = {}
-const emitter = new EventEmitter()
-emitter.setMaxListeners(500000)
 
 export async function call(provider: ethers.AbstractProvider, data: ethers.JsonRpcTransactionRequest, block?: string | number, chain?: string, options = { retry: true }): Promise<any> {
 
@@ -14,20 +11,19 @@ export async function call(provider: ethers.AbstractProvider, data: ethers.JsonR
   if (!chain) chain = 'noChain'
   const counter: Counter = getChainCounter(chain)
   const currentId = counter.requestCount++
-  const eventId = `${chain}-${currentId}`
-  let chainMaxParallelCalls = getMaxParallelRequests(chain)
+  const chainMaxParallelCalls = getMaxParallelRequests(chain)
   if (!provider) throw new Error('Provider not found for chain: ' + chain)
 
-  if (counter.activeWorkers > chainMaxParallelCalls) {
-    counter.queue.push(eventId)
-    await once(emitter, eventId)
+  if (counter.activeWorkers >= chainMaxParallelCalls) {
+    await new Promise<void>(resolve => counter.queue.push(resolve))
   }
 
   counter.activeWorkers++
 
   if (DEBUG_ENABLED) {
-    const showEveryX = counter.queue.length > 100 ? 50 : 10 // show log fewer times if lot more are queued up
-    if (currentId % showEveryX === 0) debugLog(`chain: ${chain} request #: ${currentId} queue: ${counter.queue.length} active requests: ${counter.activeWorkers}`)
+    const queued = counter.queue.length - counter.head
+    const showEveryX = queued > 100 ? 50 : 10 // show log fewer times if lot more are queued up
+    if (currentId % showEveryX === 0) debugLog(`chain: ${chain} request #: ${currentId} queue: ${queued} active requests: ${counter.activeWorkers}`)
   }
 
   let response
@@ -36,7 +32,7 @@ export async function call(provider: ethers.AbstractProvider, data: ethers.JsonR
     onComplete()
   } catch (e) {
     onComplete()
-    if (retry)
+    if (retry && !isContractRevert(e))
       return call(provider, data, block, chain, { ...options, retry: false })
     throw e
   }
@@ -45,10 +41,19 @@ export async function call(provider: ethers.AbstractProvider, data: ethers.JsonR
 
   function onComplete() {
     counter.activeWorkers--
-    if (counter.queue.length) {
-      const nextRequestId = counter.pickFromTop ? counter.queue.shift() : counter.queue.pop()
+    if (counter.head < counter.queue.length) {
+      let next: (() => void) | undefined
+      if (counter.pickFromTop) {
+        next = counter.queue[counter.head++]
+        if (counter.head > 64 && counter.head * 2 >= counter.queue.length) {
+          counter.queue = counter.queue.slice(counter.head)
+          counter.head = 0
+        }
+      } else {
+        next = counter.queue.pop()
+      }
       counter.pickFromTop = !counter.pickFromTop
-      emitter.emit(<string>nextRequestId)
+      next?.()
     }
   }
 }
@@ -69,6 +74,7 @@ function getChainCounter(chain: string) {
     COUNTERS[chain] = {
       activeWorkers: 0,
       queue: [],
+      head: 0,
       requestCount: 0,
       pickFromTop: true,
     }
@@ -78,6 +84,7 @@ function getChainCounter(chain: string) {
 interface Counter {
   activeWorkers: number;
   requestCount: number;
-  queue: string[];
+  queue: (() => void)[];
+  head: number;
   pickFromTop: boolean;
 }

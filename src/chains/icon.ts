@@ -71,8 +71,9 @@ export function toHex(value: number | bigint | string): string {
 
 export type RpcOptions = Omit<JsonRpcOptions, 'chain' | 'endpoints' | 'defaultEndpoints'>
 
-// ICON answers JSON-RPC errors (reverted call, unknown method, missing block) with HTTP 400, which
-// axios reports as a transport error; surface those as JsonRpcError and do not retry them
+// ICON answers JSON-RPC errors (reverted call, unknown method, missing block) with HTTP 400.
+// Accept 400 at the axios layer so jsonRpc sees `data.error` and throws JsonRpcError directly
+// instead of withRetry wrapping an AxiosError with formError (which strips e.response).
 function rpcErrorBody(e: any): any {
   return e?.response?.status === 400 ? e?.response?.data?.error : undefined
 }
@@ -81,7 +82,13 @@ function rpcErrorBody(e: any): any {
 export async function rpc(method: string, params?: Record<string, any>, options: RpcOptions = {}): Promise<any> {
   try {
     return await jsonRpc(method, params ?? {}, {
-      ...options, chain: CHAIN, endpoints: getEndpoints(),
+      ...options,
+      chain: CHAIN,
+      endpoints: getEndpoints(),
+      axiosConfig: {
+        validateStatus: (status: number) => (status >= 200 && status < 300) || status === 400,
+        ...options.axiosConfig,
+      },
       shouldRetry: options.shouldRetry ?? ((e) => !rpcErrorBody(e) && !(e instanceof JsonRpcError && !isRateLimitError(e))),
     })
   } catch (e) {

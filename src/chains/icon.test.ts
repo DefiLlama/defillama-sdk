@@ -2,6 +2,7 @@ import {
   DEFAULT_ENDPOINTS, getEndpoints, isIconAddress, isContractAddress, hexToBigInt, hexToNumber, fromLoop, toHex,
   call, getBalance, getTokenBalance, getTokenTotalSupply, getTokenDecimals, getTokenSymbol, getLastBlock, getBlock,
 } from "./icon";
+import { JsonRpcError } from "./rpc";
 
 const BNUSD = 'cx88fd7df7ddff82f7cc735c871dc519838cb235bb'
 const SICX = 'cx2609b924e33ef00b648a409245c7ea394c467824'
@@ -49,19 +50,24 @@ describe('chains.icon live', () => {
   jest.setTimeout(60_000)
 
   test('call returns the raw hex and typed helpers decode it', async () => {
-    expect(await call({ to: BNUSD, method: 'decimals' })).toBe('0x12')
-    expect(await getTokenDecimals({ token: BNUSD })).toBe(18)
-    expect(await getTokenSymbol({ token: BNUSD })).toBe('bnUSD')
-    const supply = await getTokenTotalSupply({ token: BNUSD })
+    expect(await call({ to: SICX, method: 'decimals' })).toBe('0x12')
+    expect(await getTokenDecimals({ token: SICX })).toBe(18)
+    expect(await getTokenSymbol({ token: SICX })).toBe('sICX')
+    const supply = await getTokenTotalSupply({ token: SICX })
     expect(supply).toMatch(/^\d+$/)
     expect(BigInt(supply) > BigInt(0)).toBe(true)
   })
 
   test('call with params', async () => {
-    const supply = await call({ to: BNUSD, method: 'xSupply', params: { net: '0x100.icon' } })
-    expect(supply).toMatch(/^0x[0-9a-f]+$/)
+    const rawBalance = await call({ to: SICX, method: 'balanceOf', params: { _owner: STAKING } })
+    expect(rawBalance).toMatch(/^0x[0-9a-f]+$/)
     const balance = await getTokenBalance({ token: SICX, owner: STAKING })
     expect(balance).toMatch(/^\d+$/)
+    expect(BigInt(rawBalance).toString()).toBe(balance)
+  })
+
+  test('HTTP 400 JSON-RPC errors surface as JsonRpcError with the node message', async () => {
+    await expect(call({ to: BNUSD, method: 'decimals', retries: 1 })).rejects.toBeInstanceOf(JsonRpcError)
   })
 
   test('call at a past height', async () => {

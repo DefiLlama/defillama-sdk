@@ -705,3 +705,15 @@ test("ChainApi - blacklistedTokens excludes a base58 token on tron", async () =>
   })
   expect(res).toEqual([])
 })
+
+test("ChainApi - sumTokens and getTokenBalances throw a clear error on null token/owner", async () => {
+  const api = new ChainApi({ chain: 'ethereum' })
+  await expect(api.getTokenBalances({
+    tokensAndOwners: [['0xdac17f958d2ee523a2206206994597c13d831ec7', null as any]],
+    permitFailure: true,
+  })).rejects.toThrow(/Invalid token\/owner pair.*owner=null/)
+  await expect(api.sumTokens({
+    tokensAndOwners: [[null as any, '0x9a849A108764a5cE2Ab4CD3208071B304a9Ac99A']],
+    permitFailure: true,
+  })).rejects.toThrow(/Invalid token\/owner pair.*token=null/)
+})

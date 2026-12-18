@@ -74,12 +74,13 @@ export class Balances {
   }
 
   _add(token: string, balance: any, optionsOrLabel?: BalancesOptionsWithLabel, options?: BalancesOptions) {
-    const { label, skipChain, tag, tags = [], isUSDValue } = getOptions({ optionsOrLabel, options })
+    this._addResolved(token, balance, getOptions({ optionsOrLabel, options }))
+  }
 
-    if (tag && typeof tag === 'string' && !tags.includes(tag))
-      tags.push(tag)
+  private _addResolved(token: string, balance: any, opts: BalancesOptions) {
+    const { label, skipChain, tag, tags, isUSDValue } = opts
 
-    token = token.replace(/\//g, ':')
+    if (token.includes('/')) token = token.replace(/\//g, ':')
     const isIBCToken = token.startsWith('ibc:')
     let chain: string | undefined = this.chain
     if (skipChain || isIBCToken) {
@@ -87,7 +88,7 @@ export class Balances {
     }
     if (chain === 'injective' && token.startsWith('peggy0x')) {
       chain = 'ethereum'
-      token = token.replace('peggy', '')
+      token = token.slice(5)
     }
 
     // pad starknet token addresses back to the canonical 32 byte form
@@ -102,15 +103,26 @@ export class Balances {
     }
 
     if (label) {
-      this._breakdownBalances[label] = this._breakdownBalances[label] ?? new Balances({ chain: this.chain, timestamp: this.timestamp })
-      this._breakdownBalances[label]._add(token, balance, { skipChain, isUSDValue })
+      const sub = this._breakdownBalances[label] ?? (this._breakdownBalances[label] = new Balances({ chain: this.chain, timestamp: this.timestamp }))
+      sub._addResolved(token, balance, { skipChain, isUSDValue })
     }
 
-    if (tags.length > 0) {
-      tags.forEach((tag) => {
-        this._taggedBalances[tag] = this._taggedBalances[tag] ?? new Balances({ chain: this.chain, timestamp: this.timestamp })
-        this._taggedBalances[tag]._add(token, balance, { skipChain, isUSDValue })
-      })
+    if (tag || (tags && tags.length > 0)) {
+      const hasTag = typeof tag === 'string' && tag.length > 0
+      if (tags && tags.length > 0) {
+        for (let i = 0; i < tags.length; i++) {
+          const t = tags[i]
+          const sub = this._taggedBalances[t] ?? (this._taggedBalances[t] = new Balances({ chain: this.chain, timestamp: this.timestamp }))
+          sub._addResolved(token, balance, { skipChain, isUSDValue })
+        }
+        if (hasTag && !tags.includes(tag!)) {
+          const sub = this._taggedBalances[tag!] ?? (this._taggedBalances[tag!] = new Balances({ chain: this.chain, timestamp: this.timestamp }))
+          sub._addResolved(token, balance, { skipChain, isUSDValue })
+        }
+      } else if (hasTag) {
+        const sub = this._taggedBalances[tag!] ?? (this._taggedBalances[tag!] = new Balances({ chain: this.chain, timestamp: this.timestamp }))
+        sub._addResolved(token, balance, { skipChain, isUSDValue })
+      }
     }
   }
 
@@ -133,66 +145,69 @@ export class Balances {
         this.addTokens(token, balance, options)
         return;
       } else if (typeof token === 'string') {
-        balance.forEach((v) => this._add(token, v, options))
+        for (let i = 0; i < balance.length; i++) this._addResolved(token, balance[i], options)
         return;
       }
     }
 
     if (typeof token !== 'string') throw new Error('token must be a string')
-    this._add(token, balance, options)
+    this._addResolved(token, balance, options)
   }
 
   addToken(token: string, balance: any, optionsOrLabel?: BalancesOptionsWithLabel, options?: BalancesOptions) {
-    options = getOptions({ optionsOrLabel, options })
-    this._add(token, balance, options)
+    this._addResolved(token, balance, getOptions({ optionsOrLabel, options }))
   }
 
   addGasToken(balance: any, optionsOrLabel?: BalancesOptionsWithLabel, options?: BalancesOptions) {
-    options = getOptions({ optionsOrLabel, options })
-    this._add(nullAddress, balance, options)
+    this._addResolved(nullAddress, balance, getOptions({ optionsOrLabel, options }))
   }
 
   addCGToken(token: string, balance: any, optionsOrLabel?: BalancesOptionsWithLabel, options?: BalancesOptions) {
-    options = getOptions({ optionsOrLabel, options })
-    this.addTokenVannila('coingecko:' + token, balance, options)
+    const resolved = getOptions({ optionsOrLabel, options })
+    resolved.skipChain = true
+    this._addResolved('coingecko:' + token, balance, resolved)
   }
 
   addTokenVannila(token: string, balance: any, optionsOrLabel?: BalancesOptionsWithLabel, options?: BalancesOptions) {
-    options = getOptions({ optionsOrLabel, options })
-    this._add(token, balance, { ...options, skipChain: true })
+    const resolved = getOptions({ optionsOrLabel, options })
+    resolved.skipChain = true
+    this._addResolved(token, balance, resolved)
   }
 
   addUSDValue(balance: any, optionsOrLabel?: BalancesOptionsWithLabel, options?: BalancesOptions) {
-    options = getOptions({ optionsOrLabel, options })
+    const resolved = getOptions({ optionsOrLabel, options })
 
-    if (options.id) {
-      this.add(options.id, balance, { ...options, isUSDValue: true, skipChain: true })
+    if (resolved.id) {
+      resolved.isUSDValue = true
+      resolved.skipChain = true
+      this.add(resolved.id, balance, resolved)
       return;
     }
 
-    this.addCGToken('tether', balance, { ...options, skipChain: true })
+    resolved.skipChain = true
+    this._addResolved('coingecko:tether', balance, resolved)
   }
 
   addTokens(tokens: string[], balances: any[], optionsOrLabel?: BalancesOptionsWithLabel, options?: BalancesOptions) {
-    options = getOptions({ optionsOrLabel, options })
+    const resolved = getOptions({ optionsOrLabel, options })
     if (!Array.isArray(tokens)) throw new Error('tokens must be an array')
     if (!Array.isArray(balances)) throw new Error('balances must be an array')
     if (tokens.length !== balances.length) throw new Error('token and balance must have the same length')
 
-    tokens.forEach((v, i) => this._add(v, balances[i], options))
+    for (let i = 0; i < tokens.length; i++) this._addResolved(tokens[i], balances[i], resolved)
   }
 
   addBalances(balances: BalancesV1 | Balances, optionsOrLabel?: BalancesOptionsWithLabel, options?: (BalancesOptions & { skipBreakdown?: boolean })) {
-    options = getOptions({ optionsOrLabel, options })
+    const resolved = getOptions({ optionsOrLabel, options }) as BalancesOptions & { skipBreakdown?: boolean }
     if (isLlamaBalancesObject(balances)) {
       const balancesInstance = balances as Balances
       if (balancesInstance === this) return;
 
 
       // if balances object has breakdown by label, and overall label is not set, we copy existing breakdown balances into this instance
-      if (balancesInstance.hasBreakdownBalances() && !options.skipBreakdown && !options.label) {
+      if (balancesInstance.hasBreakdownBalances() && !resolved.skipBreakdown && !resolved.label) {
         this._breakdownBalances = this._breakdownBalances ?? {}
-        const { label, ...restOptions } = options
+        const { label, ...restOptions } = resolved
         Object.entries(balancesInstance.getBreakdownBalances()).forEach(([label, breakdown]) => {
           this._breakdownBalances[label] = this._breakdownBalances[label] ?? new Balances({ chain: this.chain, timestamp: this.timestamp })
           this._breakdownBalances[label].addBalances(breakdown, restOptions)
@@ -201,24 +216,28 @@ export class Balances {
 
       if (balancesInstance.hasTaggedBalances()) {
         this._taggedBalances = this._taggedBalances ?? {}
-        const { label, ...restOptions } = options
+        const { label, ...restOptions } = resolved
         Object.entries(balancesInstance.getTaggedBalances()).forEach(([tag, taggedBalance]) => {
           this._taggedBalances[tag] = this._taggedBalances[tag] ?? new Balances({ chain: this.chain, timestamp: this.timestamp })
           this._taggedBalances[tag].addBalances(taggedBalance, restOptions)
         })
       }
 
-      if (Object.keys(balancesInstance._usdBalances).length > 0) {
-        Object.entries(balancesInstance._usdBalances).forEach(([token, balance]) => {
-          this._add(token, balance, { ...options, skipChain: true, isUSDValue: true })
-        })
+      if (hasEntries(balancesInstance._usdBalances)) {
+        const usdOpts = { ...resolved, skipChain: true, isUSDValue: true }
+        for (const [token, balance] of Object.entries(balancesInstance._usdBalances)) {
+          this._addResolved(token, balance, usdOpts)
+        }
       }
 
       balances = balancesInstance.getBalances()
 
     }
     if (balances === this._balances) return;
-    Object.entries(balances).forEach(([token, balance]) => this._add(token, balance, { ...options, skipChain: true }))
+    const mergedOpts = { ...resolved, skipChain: true }
+    for (const [token, balance] of Object.entries(balances)) {
+      this._addResolved(token, balance, mergedOpts)
+    }
   }
 
   getBalances(): BalancesV1 {
@@ -303,21 +322,24 @@ export class Balances {
       debugData.tokenData = tokenData
     }
 
-    if (this.hasBreakdownBalances()) {
-      const entries = Object.entries(this.getBreakdownBalances())
-      const values = await Promise.all(entries.map(([, breakdown]) => breakdown.getUSDValue()))
-      entries.forEach(([label], idx) => {
-        (response as any).labelBreakdown[label] = values[idx]
+    const hasBreakdowns = this.hasBreakdownBalances()
+    const hasTags = this.hasTaggedBalances()
+    if (hasBreakdowns || hasTags) {
+      const breakdownEntries = hasBreakdowns ? Object.entries(this.getBreakdownBalances()) : []
+      const tagEntries = hasTags ? Object.entries(this.getTaggedBalances()) : []
+      const [breakdownValues, tagValues] = await Promise.all([
+        breakdownEntries.length ? Promise.all(breakdownEntries.map(([, breakdown]) => breakdown.getUSDValue())) : Promise.resolve([]),
+        tagEntries.length ? Promise.all(tagEntries.map(([, taggedBalance]) => taggedBalance.getUSDValue())) : Promise.resolve([]),
+      ])
+      breakdownEntries.forEach(([label], idx) => {
+        (response as any).labelBreakdown[label] = breakdownValues[idx]
       })
-    }
-
-    if (this.hasTaggedBalances()) {
-      (response as any).tagBreakdown = {}
-      const entries = Object.entries(this.getTaggedBalances())
-      const values = await Promise.all(entries.map(([, taggedBalance]) => taggedBalance.getUSDValue()))
-      entries.forEach(([tag], idx) => {
-        (response as any).tagBreakdown[tag] = values[idx]
-      })
+      if (hasTags) {
+        (response as any).tagBreakdown = {}
+        tagEntries.forEach(([tag], idx) => {
+          (response as any).tagBreakdown[tag] = tagValues[idx]
+        })
+      }
     }
 
 
@@ -367,23 +389,26 @@ export class Balances {
   }
 
   subtract(balances: BalancesV1 | Balances, optionsOrLabel?: BalancesOptionsWithLabel, options?: BalancesOptions) {
-    options = getOptions({ optionsOrLabel, options })
+    const resolved = getOptions({ optionsOrLabel, options })
     if (isLlamaBalancesObject(balances)) {
       if (balances === this) return;
       const balancesInstance = balances as Balances
-      Object.entries(balancesInstance._usdBalances).forEach(([token, balance]) => {
-        this._add(token, Number(balance) * -1, { skipChain: true, label: options!.label, isUSDValue: true })
-      })
+      if (hasEntries(balancesInstance._usdBalances)) {
+        const usdOpts = { skipChain: true, label: resolved.label, isUSDValue: true }
+        for (const [token, balance] of Object.entries(balancesInstance._usdBalances)) {
+          this._addResolved(token, Number(balance) * -1, usdOpts)
+        }
+      }
       balances = balancesInstance.getBalances()
     }
-    Object.entries(balances).forEach(([token, balance]) => {
-      this._add(token, Number(balance) * -1, { skipChain: true, label: options!.label })
-    })
+    const subOpts = { skipChain: true, label: resolved.label }
+    for (const [token, balance] of Object.entries(balances)) {
+      this._addResolved(token, Number(balance) * -1, subOpts)
+    }
   }
 
   subtractToken(token: string, balance: any, optionsOrLabel?: BalancesOptionsWithLabel, options?: BalancesOptions) {
-    options = getOptions({ optionsOrLabel, options })
-    this._add(token, Number(balance) * -1, options)
+    this._addResolved(token, Number(balance) * -1, getOptions({ optionsOrLabel, options }))
   }
 
   removeNegativeBalances() {
