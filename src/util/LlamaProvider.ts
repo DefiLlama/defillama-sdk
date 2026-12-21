@@ -95,7 +95,15 @@ export class LlamaProvider extends FallbackProvider {
       seenUrls.add(p.url)
       toCheck.push(p)
     }
+    const configuredRPCs = this.rpcs
     await Promise.all(toCheck.map(checkRPCWorks))
+
+    // The check runs once and its result is kept for as long as the provider lives. When every regular rpc missed it (a short
+    // outage, a rate limit, or a slow answer against the 8s health check timeout), each call on the chain failed with
+    // "No RPCs available" for the rest of the run, although the same rpcs answered moments later: chains with one or two public
+    // rpcs (bitkub, dexalot) lost 10-50% of their hourly runs this way. An empty pool says nothing about which rpc is better,
+    // so the configured list is kept and each request goes through the usual failover and retries.
+    if (!this.rpcs.length) this.rpcs = configuredRPCs
 
     // we are doing this because I noticed that one of the rpcs can go rouge and return very high block number
     const blockValues = Object.values(currentBlocks)
@@ -260,7 +268,7 @@ export class LlamaProvider extends FallbackProvider {
         // rpcPost throws the `error` object of the JSON-RPC response as is, everything else (transport, timeout,
         // malformed body) is an Error instance. Used to tell a contract revert from an rpc failure, see isContractRevert
         const jsonRpcError = !!e && !(e instanceof Error)
-        errors.push({ host: runner.url, error: (e?.message ?? e), jsonRpcError })
+        errors.push({ host: runner.url, error: (e?.message ?? e), jsonRpcError, ...getErrorDetail(e, jsonRpcError) })
         // Require two independent RPCs to confirm an EVM revert before failing fast: a single lagging/broken node can revert on valid state
         if (method === 'call' && jsonRpcError && REVERT_PATTERN.test(String(e?.message ?? e))) {
           if (++revertCount >= 2) break
@@ -433,14 +441,57 @@ function toHex(n: number | string) {
   return '0x' + n.toString(16)
 }
 
+const RPC_HARD_DEADLINE_GRACE_MS = 10_000
+
+// Some rpcs put the actual reason of a JSON-RPC error in `data` and leave `message` generic, which logs.range.ts needs to see:
+// tenderly gateways: { message: "invalid params", data: "Block range too large: maximum 9000 blocks without an access key ..." }
+// erpc: { message: "getLogs request exceeded max allowed range", data: { details: { maxAllowedRange: 30000 } } }
+// Revert data of an eth_call (a hex string) is not a reason and is left out.
+function getErrorDetail(e: any, jsonRpcError: boolean): { data?: any } {
+  const rawData = jsonRpcError ? e?.data : e?.response?.data?.error?.data
+  if (rawData === undefined || rawData === null) return {}
+  if (typeof rawData === 'object') return { data: rawData }
+  if (typeof rawData === 'string' && !/^0x[0-9a-f]*$/i.test(rawData)) return { data: rawData.slice(0, 300) }
+  return {}
+}
+
+// the reason an rpc gave in the body of a non-2xx answer: a JSON-RPC envelope ({ error: { message } }), bare { message }, or plain text
+export function getHttpErrorReason(body: any): string | undefined {
+  if (typeof body === 'string') {
+    const trimmed = body.trim()
+    if (!trimmed || trimmed.startsWith('<')) return undefined
+    return trimmed.replace(/\s+/g, ' ').slice(0, 300)
+  }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return undefined
+  const reason = typeof body.error === 'string' ? body.error : (body.error?.message ?? body.message)
+  if (typeof reason !== 'string' || !reason.trim()) return undefined
+  return reason.trim().replace(/\s+/g, ' ').slice(0, 300)
+}
+
 // A public RPC behind a dead or re-routed domain can answer HTTP 200 with an HTML page, an empty body or a JSON object without `result`
 // (seen on mainnet.telos.net/evm). Reading `data.result` off that gave `undefined`, which the caller treated as a successful
 // call and handed to the ABI decoder, so the error surfaced as "invalid BytesLike value null" / a multicall failure instead of the
 // provider moving on to the next RPC. Anything that is not a JSON-RPC envelope with a `result` is therefore thrown here.
+//
+// Many RPCs state the reason for a refusal in the body of a 4xx/429 answer (drpc: 400 "ranges over 100 blocks are not supported on
+// free plan", sentio: 429 "public eth_getLogs is limited to 100 blocks", pharos: 400 "The block range is too large ..."). axios drops
+// the body and reports only "Request failed with status code 400", so getLogs could not tell a too-wide range from a dead host.
+// The reason is appended to that message; it stays an Error instance, so it is still handled as an rpc failure and never as a revert.
 async function rpcPost(rpc: string, method: string, params: any[], timeoutEnvKey: string, defaultTimeout: string): Promise<any> {
-  const { data } = await axios.post(rpc, { jsonrpc: '2.0', id: 1, params, method }, {
-    timeout: +(getEnvValue(timeoutEnvKey, defaultTimeout) as any),
-  })
+  let data: any
+  const timeout = +(getEnvValue(timeoutEnvKey, defaultTimeout) as any)
+  // axios `timeout` only fires on an idle socket. An rpc that keeps the connection busy without ever completing the answer
+  // (seen on evm-rpc.archive.nibiru.fi under load: one eth_getLogs still pending after 15 minutes) held the whole run until
+  // the runner killed it, so the request also gets a hard deadline.
+  const deadline = timeout > 0 ? AbortSignal.timeout(timeout + RPC_HARD_DEADLINE_GRACE_MS) : undefined
+  try {
+    ({ data } = await axios.post(rpc, { jsonrpc: '2.0', id: 1, params, method }, { timeout, signal: deadline }))
+  } catch (e: any) {
+    if (deadline?.aborted && e instanceof Error) e.message = `timeout of ${timeout + RPC_HARD_DEADLINE_GRACE_MS}ms exceeded (hard deadline)`
+    const reason = getHttpErrorReason(e?.response?.data)
+    if (reason && e instanceof Error && !e.message.includes(reason)) e.message = `${e.message}: ${reason}`
+    throw e
+  }
   if (!data || typeof data !== 'object' || Array.isArray(data))
     throw new Error(`${method} on ${rpc}: not a JSON-RPC response: ${String(data).slice(0, 120)}`)
   if (data.error) throw data.error

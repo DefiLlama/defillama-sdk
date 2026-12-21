@@ -100,9 +100,84 @@ describe('range hints', () => {
     ['eth_getLogs is limited to 50 blocks range for this API key', 50],
     ['eth_getLogs is limited to 800 blocks range', 800],
     ['archive node block range limited to 1000 blocks', 1000],
+    // answers of public rpcs to a 200k block eth_getLogs, 2026-12-21
+    ['maximum [from, to] blocks distance: 10000', 10000], // cosmos evm: cronos, injective, nibiru
+    ['maximum [from, to] blocks distance: 1024', 1024], // rpc.stable.xyz
+    ['Request failed with status code 400: ranges over 100 blocks are not supported on free plan', 100], // drpc
+    ['Request failed with status code 429: public eth_getLogs is limited to 100 blocks', 100], // sentio
+    ['Request failed with status code 400: block range greater than 1000 max', 1000], // b2-mainnet.alt.technology
+    ['Request failed with status code 400: param error; The block range is too large. Consider narrowing it down to within 1,000 blocks.', 1000], // rpc.pharos.xyz
+    ['Error:\n  Cannot request logs over more than 500 blocks\n', 500], // node.mainnet.etherlink.com
+    ['eth_getLogs range exceeds fallback limit 10000 blocks', 10000], // infra.originstake.com/pharos
+    ['query exceeds max block range 10,000', 10000],
+    ['Block range too large: maximum allowed is 10,000 blocks', 10000],
+    ['eth_getLogs is limited to 10,000 blocks', 10000],
   ])('%s', (msg, span) => {
     expect(getHintedBlockSpan(new Error(msg as string))).toBe(span)
     expect(isRangeTooWideError(new Error(msg as string))).toBe(true)
+  })
+
+  test.each([
+    'E_LOGS_RANGE_EXCEEDED', // rpc.matchain.io
+    'Block range is too large', // node.mainnet.etherlink.com
+    'getLogs request exceeded max allowed range', // erpc: rpc.tac.build, infra.originstake.com/pharos
+  ])('a range complaint without a stated cap still narrows: %s', (msg) => {
+    expect(isRangeTooWideError(new Error(msg))).toBe(true)
+    expect(getHintedBlockSpan(new Error(msg))).toBeUndefined()
+  })
+
+  // tenderly public gateways (in the pool of boba and many other chains): the message is generic, the reason is in `data`
+  test('reads the reason tenderly states in the data of an "invalid params" error', () => {
+    const poolError = {
+      llamaRPCError: true,
+      errors: [{
+        host: 'https://gateway.tenderly.co/public/boba-ethereum', error: 'invalid params', jsonRpcError: true,
+        data: 'Block range too large: maximum 9000 blocks without an access key. Try [0x2937608, 0x2939930], or use an access key for larger ranges.',
+      }],
+    }
+    expect(isRangeTooWideError(poolError)).toBe(true)
+    expect(getHintedBlockSpan(poolError)).toBe(9000)
+    expect(isRangeTooWideError({ llamaRPCError: true, errors: [{ host: 'a', error: 'invalid params', jsonRpcError: true }] })).toBe(false)
+  })
+
+  test('reads the cap erpc states in the structured part of the error', () => {
+    const poolError = {
+      llamaRPCError: true,
+      errors: [
+        { host: 'a', error: 'Request failed with status code 400: ranges over 100 blocks are not supported on free plan', jsonRpcError: false },
+        {
+          host: 'b', error: 'getLogs request exceeded max allowed range', jsonRpcError: true,
+          data: { code: 'ErrGetLogsExceededMaxAllowedRange', message: 'getLogs request exceeded max allowed range', details: { requestRange: 200001, maxAllowedRange: 3000 } },
+        },
+      ],
+    }
+    expect(isRangeTooWideError(poolError)).toBe(true)
+    expect(getHintedBlockSpan(poolError)).toBe(3000)
+  })
+
+  // the pool that failed every stable adapter from 2026-12-18: only rpc.stable.xyz serves more than 100 blocks
+  test('the stable pool narrows to the one rpc that can serve the range', async () => {
+    const asked: Array<[number, number]> = []
+    const poolProvider: any = {
+      getLogs: async ({ fromBlock, toBlock }: any) => {
+        if (toBlock - fromBlock > 1024) {
+          const err: any = new Error('all rpcs failed')
+          err.llamaRPCError = true
+          err.errors = [
+            { host: 'sentio', error: 'Request failed with status code 429: public eth_getLogs is limited to 100 blocks', jsonRpcError: false },
+            { host: 'stable', error: 'maximum [from, to] blocks distance: 1024', jsonRpcError: true },
+            { host: 'drpc', error: 'Request failed with status code 400: ranges over 100 blocks are not supported on free plan', jsonRpcError: false },
+          ]
+          throw err
+        }
+        asked.push([fromBlock, toBlock])
+        return []
+      },
+    }
+    await call(poolProvider, 51_023_609, 51_389_158)
+    expect(asked).toHaveLength(Math.ceil(365_550 / 1024))
+    expect(asked[0][0]).toBe(51_023_609)
+    expect(asked[asked.length - 1][1]).toBe(51_389_158)
   })
 
   test.each([
@@ -115,6 +190,8 @@ describe('range hints', () => {
     'Invalid API key',
     'API key is missing',
     'request timed out',
+    'exceeded max concurrent connections',
+    'exceeded max quota for this key',
   ])('not a range complaint: %s', (msg) => {
     expect(isRangeTooWideError(new Error(msg))).toBe(false)
   })
@@ -169,5 +246,90 @@ describe('range hints', () => {
     'Payload Too Large',
   ])('treats %s as a range-too-wide complaint', (msg) => {
     expect(isRangeTooWideError(new Error(msg))).toBe(true)
+  })
+
+  test('falls back to halving when one rpc gives a tiny cap and another complains about range without a cap', async () => {
+    const asked: Array<[number, number]> = []
+    const poolProvider: any = {
+      getLogs: async ({ fromBlock, toBlock }: any) => {
+        if (toBlock - fromBlock + 1 > 10_000) {
+          const err: any = new Error('all rpcs failed')
+          err.llamaRPCError = true
+          err.errors = [
+            { host: 'drpc', error: 'Request failed with status code 400: ranges over 100 blocks are not supported on free plan', jsonRpcError: false },
+            { host: 'wider', error: 'Block range is too large', jsonRpcError: true },
+          ]
+          throw err
+        }
+        asked.push([fromBlock, toBlock])
+        return []
+      },
+    }
+    expect(getHintedBlockSpan({
+      llamaRPCError: true,
+      errors: [
+        { error: 'ranges over 100 blocks are not supported on free plan' },
+        { error: 'Block range is too large' },
+      ],
+    })).toBe(100)
+    // 250k blocks: minBlockSpan = 125; jumping to 100 would abort, halving discovers the 10k-block rpc
+    await call(poolProvider, 1_000_000, 1_249_999)
+    expect(asked.length).toBeLessThanOrEqual(30)
+  })
+
+  test('timeout/504/413 on another rpc does not discard a known-good cap', async () => {
+    let failedRounds = 0
+    const asked: Array<[number, number]> = []
+    const poolProvider: any = {
+      getLogs: async ({ fromBlock, toBlock }: any) => {
+        if (toBlock - fromBlock + 1 > 200) {
+          failedRounds++
+          const err: any = new Error('all rpcs failed')
+          err.llamaRPCError = true
+          err.errors = [
+            { host: 'capped', error: 'eth_getLogs is limited to 200 blocks', jsonRpcError: true },
+            { host: 'slow', error: 'timeout of 40000ms exceeded (hard deadline)', jsonRpcError: false },
+          ]
+          throw err
+        }
+        asked.push([fromBlock, toBlock])
+        return []
+      },
+    }
+    // 365,550 blocks: minBlockSpan = 183; jumping straight to 200 succeeds in 1 failed round (halving 250 -> 125 would throw)
+    await call(poolProvider, 1_000_000, 1_365_549)
+    expect(failedRounds).toBe(1)
+    expect(asked).toHaveLength(Math.ceil(365_550 / 200))
+  })
+
+  test('uses the stated cap as a floor when halving alongside an unhinted range complaint', async () => {
+    const asked: Array<[number, number]> = []
+    const poolProvider: any = {
+      getLogs: async ({ fromBlock, toBlock }: any) => {
+        if (toBlock - fromBlock + 1 > 200) {
+          const err: any = new Error('all rpcs failed')
+          err.llamaRPCError = true
+          err.errors = [
+            { host: 'capped', error: 'eth_getLogs is limited to 200 blocks', jsonRpcError: true },
+            { host: 'unhinted', error: 'Block range is too large', jsonRpcError: true },
+          ]
+          throw err
+        }
+        asked.push([fromBlock, toBlock])
+        return []
+      },
+    }
+    // 365,550 blocks: minBlockSpan = 183; halving clamps at the 200-block floor instead of stepping to 125 and throwing
+    await call(poolProvider, 1_000_000, 1_365_549)
+    expect(asked).toHaveLength(Math.ceil(365_550 / 200))
+  })
+
+  test('recognizes structured maxAllowedRange even when message is generic', () => {
+    const poolError = {
+      llamaRPCError: true,
+      errors: [{ host: 'erpc', error: 'invalid params', jsonRpcError: true, data: { details: { maxAllowedRange: 3000 } } }],
+    }
+    expect(isRangeTooWideError(poolError)).toBe(true)
+    expect(getHintedBlockSpan(poolError)).toBe(3000)
   })
 })

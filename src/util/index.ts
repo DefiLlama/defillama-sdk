@@ -9,7 +9,7 @@ export { getLatestBlock, getTimestamp, lookupBlock, } from "./blocks";
 export { convertToBigInt } from "./common"
 import pLimit from 'p-limit';
 import { getParallelGetLogsLimit, ENV_CONSTANTS } from "./env";
-import { getHintedBlockSpan, isRangeTooWideError } from "./logs.range";
+import { getHintedBlockSpan, hasUnhintedRangeComplaint, isRangeTooWideError } from "./logs.range";
 
 export const runInPromisePool = runInPromisePoolOrig
 
@@ -74,11 +74,14 @@ const MAX_SUB_QUERIES = 2000;
 function narrowBlockSpan(attemptedSpan: number, e: any): number | undefined {
   if (!isRangeTooWideError(e)) return undefined;
   const hinted = getHintedBlockSpan(e);
-  if (hinted !== undefined && hinted < attemptedSpan) return hinted;
+  const hasValidHint = hinted !== undefined && hinted < attemptedSpan;
+  if (hasValidHint && !hasUnhintedRangeComplaint(e)) return hinted;
   let next = Math.floor(attemptedSpan / 2);
   if (next > 510 && next < 2000) next = 1000;
   if (next > 5100 && next < 10000) next = 10000;
   if (next >= attemptedSpan) next = Math.floor(attemptedSpan / 2);
+  // Keep the largest stated cap as a floor so halving never overshoots a known-good RPC below minBlockSpan
+  if (hasValidHint && next < hinted) next = hinted;
   return next >= 1 ? next : undefined;
 }
 

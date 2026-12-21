@@ -103,3 +103,51 @@ test('startup health check retries once before removing an rpc', async () => {
   expect(flakyCalls).toBe(2)
   expect(p.rpcs.map((i: any) => i.url)).toEqual([FLAKY, GOOD])
 })
+
+// bitkub and dexalot in production: one or two public rpcs, both miss the check now and then, and the run died with
+// "No RPCs available" although the rpc answered the next request
+test('a health check that every rpc misses keeps the configured rpcs instead of leaving the chain without any', async () => {
+  process.env.SKIP_RPC_CHECK = ''
+  const ONLY = 'https://only-rpc.example'
+  process.env.TESTSTARTUPOUTAGE_RPC = ONLY
+  let healthy = false
+  post.mockImplementation(async (_url: string, body: any) => {
+    if (!healthy) throw new Error('timeout of 8000ms exceeded')
+    return { data: { jsonrpc: '2.0', id: 1, result: body.method === 'eth_blockNumber' ? '0x100' : RESULT } }
+  })
+  const p = getProvider('teststartupoutage' as any) as any
+  await p._isReady
+  process.env.SKIP_RPC_CHECK = 'true'
+  expect(p.rpcs.map((i: any) => i.url)).toEqual([ONLY])
+
+  healthy = true
+  await expect(p.call({ to: TARGET, data: '0x' })).resolves.toBe(RESULT)
+})
+
+test('out-of-sync archival rpc is removed and not restored', async () => {
+  process.env.SKIP_RPC_CHECK = ''
+  const H1 = 'https://healthy1.example'
+  const H2 = 'https://healthy2.example'
+  const H3 = 'https://healthy3.example'
+  const STALE_ARCHIVAL = 'https://stale-archival.example'
+  process.env.TESTSTALEARCHIVAL_RPC = `${H1},${H2},${H3}`
+  process.env.TESTSTALEARCHIVAL_ARCHIVAL_RPC = STALE_ARCHIVAL
+  post.mockImplementation(async (url: string) => {
+    const block = url === STALE_ARCHIVAL ? '0x100' : '0x20000'
+    return { data: { jsonrpc: '2.0', id: 1, result: block } }
+  })
+  const p = getProvider('teststalearchival' as any) as any
+  await p._isReady
+  process.env.SKIP_RPC_CHECK = 'true'
+  expect(p.rpcs.map((i: any) => i.url)).toEqual([H1, H2, H3])
+  expect(p.archivalRPCs).toEqual([])
+})
+
+test('a request gets a hard deadline on top of the idle-socket timeout', async () => {
+  badResponse = () => ({ data: { jsonrpc: '2.0', id: 1, result: RESULT } })
+  await provider().call({ to: TARGET, data: '0x' })
+  const options = post.mock.calls[0][2]
+  expect(options.timeout).toBe(30000)
+  expect(options.signal).toBeInstanceOf(AbortSignal)
+  expect(options.signal.aborted).toBe(false)
+})

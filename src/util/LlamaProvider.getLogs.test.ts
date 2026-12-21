@@ -136,6 +136,64 @@ describe('LlamaProvider getLogs runner selection', () => {
     expect(new Set(called).size).toBe(7)
   })
 
+  test('keeps the reason an rpc states in the body of a non-2xx answer', async () => {
+    const provider = new LlamaProvider({
+      providers: ['https://drpc.example', 'https://sentio.example', 'https://erpc.example'].map(url => ({
+        url,
+        provider: new JsonRpcProvider(url),
+      })),
+      archivalRPCs: [],
+      chainId: 1,
+      chainName: 'ethereum',
+    }, { cacheTimeout: 5_000, quorum: 1, eventQuorum: 1 })
+    const httpError = (status: number, data: any) => Object.assign(new Error(`Request failed with status code ${status}`), { response: { status, data } })
+    jest.spyOn(axios, 'post').mockImplementation(async (url: any) => {
+      if (String(url) === 'https://drpc.example')
+        throw httpError(400, { id: 1, jsonrpc: '2.0', error: { message: 'ranges over 100 blocks are not supported on free plan', code: 35 } })
+      if (String(url) === 'https://sentio.example')
+        throw httpError(429, { code: 8, message: 'public eth_getLogs is limited to 100 blocks', details: [] })
+      return {
+        data: {
+          jsonrpc: '2.0', id: 1,
+          error: { code: -32012, message: 'getLogs request exceeded max allowed range', data: { details: { requestRange: 200001, maxAllowedRange: 3000 } } },
+        },
+      } as any
+    })
+
+    const failure: any = await provider.getLogs({ fromBlock: 1, toBlock: 200001, topics: [] }).catch(e => e)
+    expect(failure.llamaRPCError).toBe(true)
+    const byHost = Object.fromEntries(failure.errors.map((i: any) => [i.host, i]))
+    expect(byHost['https://drpc.example']).toMatchObject({ jsonRpcError: false, error: 'Request failed with status code 400: ranges over 100 blocks are not supported on free plan' })
+    expect(byHost['https://sentio.example']).toMatchObject({ jsonRpcError: false, error: 'Request failed with status code 429: public eth_getLogs is limited to 100 blocks' })
+    expect(byHost['https://erpc.example']).toMatchObject({ jsonRpcError: true, data: { details: { maxAllowedRange: 3000 } } })
+  })
+
+  test('preserves error.data on HTTP 4xx JSON-RPC envelopes and plain-text 4xx bodies', async () => {
+    const provider = new LlamaProvider({
+      providers: ['https://tenderly.example', 'https://plaintext.example', 'https://html.example'].map(url => ({
+        url,
+        provider: new JsonRpcProvider(url),
+      })),
+      archivalRPCs: [],
+      chainId: 1,
+      chainName: 'ethereum',
+    }, { cacheTimeout: 5_000, quorum: 1, eventQuorum: 1 })
+    const httpError = (status: number, data: any) => Object.assign(new Error(`Request failed with status code ${status}`), { response: { status, data } })
+    jest.spyOn(axios, 'post').mockImplementation(async (url: any) => {
+      if (String(url) === 'https://tenderly.example')
+        throw httpError(400, { jsonrpc: '2.0', id: 1, error: { code: -32602, message: 'invalid params', data: 'Block range too large: maximum 9000 blocks' } })
+      if (String(url) === 'https://plaintext.example')
+        throw httpError(400, 'Block range too large: max 500 blocks')
+      throw httpError(502, '<!DOCTYPE html><html>Bad Gateway</html>')
+    })
+
+    const failure: any = await provider.getLogs({ fromBlock: 1, toBlock: 200001, topics: [] }).catch(e => e)
+    const byHost = Object.fromEntries(failure.errors.map((i: any) => [i.host, i]))
+    expect(byHost['https://tenderly.example']).toMatchObject({ jsonRpcError: false, error: 'Request failed with status code 400: invalid params', data: 'Block range too large: maximum 9000 blocks' })
+    expect(byHost['https://plaintext.example']).toMatchObject({ jsonRpcError: false, error: 'Request failed with status code 400: Block range too large: max 500 blocks' })
+    expect(byHost['https://html.example']).toMatchObject({ jsonRpcError: false, error: 'Request failed with status code 502' })
+  })
+
   test('does not mutate caller filter bounds and sends valid hex on failover retry', async () => {
     const provider = new LlamaProvider({
       providers: ['https://rpc1.example', 'https://rpc2.example'].map(url => ({
