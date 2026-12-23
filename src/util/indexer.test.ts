@@ -467,6 +467,16 @@ describe("pagination", () => {
       expect(logs.map(l => l.blockNumber)).toEqual([10, 12, 14]);
     });
 
+    test("an OR list in extraTopics fans out the same way as in topics", async () => {
+      const indexer = loadIndexer(v4Env);
+      logsHandler = scalarTopicServer;
+      const logs = await indexer.getLogs({ ...logOptions, chain: "robinhood", limit: 1000, extraTopics: [[C, A, B, A]] });
+      const logRequests = requests.filter(r => r.path === "/logs");
+      expect(logRequests.map(r => r.params.topic1)).toEqual([C, A, B]);
+      expect(logRequests.every(r => r.params.topic0 === TOPIC0)).toBe(true);
+      expect(logs.map(l => l.blockNumber)).toEqual([10, 12, 14]);
+    });
+
     test("merged rows reach the processor in block order, one batch at a time, with offset and limit over the merge", async () => {
       const indexer = loadIndexer(v4Env);
       logsHandler = params => scalarTopicServer(params).filter(r => params.after_block === undefined || r.block_number > params.after_block);
