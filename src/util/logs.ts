@@ -43,7 +43,7 @@ export type GetLogsOptions = {
   fromBlock?: number;
   toBlock?: number;
   topics?: GetLogsTopics;
-  extraTopics?: string[];
+  extraTopics?: GetLogsTopics;
   chain?: string;
   eventAbi?: string | any;
   fromTimestamp?: number;
