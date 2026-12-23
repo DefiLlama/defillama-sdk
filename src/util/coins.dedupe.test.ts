@@ -37,3 +37,26 @@ test("concurrent getPrices waiters rethrow when the shared fetch fails instead o
   const recovered = await getPrices(["ethereum:0x0000000000000000000000000000000000000001"], 1700000000);
   expect(recovered["ethereum:0x0000000000000000000000000000000000000001"].price).toBe(42);
 });
+
+test("a 'now' call that starts after the 30 minute cache reset gets the price of the in-flight fetch it waits on", async () => {
+  const key = "coingecko:in-flight-across-the-now-reset";
+  const startedAt = Date.now();
+  let answer: (value: any) => void = () => {};
+  post.mockImplementationOnce(() => new Promise(resolve => { answer = resolve; }));
+
+  const first = getPrices([key], "now");
+  while (!post.mock.calls.length) await new Promise(resolve => setImmediate(resolve));
+
+  const clock = jest.spyOn(Date, "now").mockReturnValue(startedAt + 31 * 60 * 1000);
+  try {
+    const second = getPrices([key], "now");
+    answer({ data: { coins: { [key]: { price: 2, symbol: "FOO", timestamp: 1700000000 } } } });
+
+    const [r1, r2] = await Promise.all([first, second]);
+    expect(r1[key].price).toBe(2);
+    expect(r2[key]?.price).toBe(2);
+    expect(post).toHaveBeenCalledTimes(1);
+  } finally {
+    clock.mockRestore();
+  }
+});

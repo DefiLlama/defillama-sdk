@@ -88,6 +88,12 @@ const priceCacheAll: { [timestamp: string]: { [PK: string]: any } } = {
   now: seedNowPriceCache()
 };
 
+function resetCacheInPlace(cache: { [PK: string]: any } | undefined, seed: { [PK: string]: any } = {}) {
+  if (!cache) return;
+  for (const key of Object.keys(cache)) delete cache[key];
+  Object.assign(cache, seed);
+}
+
 const mcapCacheAll: { [timestamp: string]: { [PK: string]: any } } = {};
 const inflightCoins = new Map<string, Promise<void>>();
 
@@ -105,8 +111,8 @@ async function getPricesData(
   // expire the "now" caches so current prices are never served older than nowCacheTTL
   if (+Date.now() - lastNowCacheClear > nowCacheTTL) {
     lastNowCacheClear = +Date.now();
-    priceCacheAll.now = seedNowPriceCache();
-    delete mcapCacheAll.now;
+    resetCacheInPlace(priceCacheAll.now, seedNowPriceCache());
+    resetCacheInPlace(mcapCacheAll.now);
   }
 
   const cacheAllObject = dataType === "price" ? priceCacheAll : mcapCacheAll
