@@ -201,7 +201,8 @@ async function main() {
 }
 
 const blacklist: string[] = [
-  'https://eth.api.onfinality.io/public'
+  'https://eth.api.onfinality.io/public',
+  'https://cloudflare-eth.com', // eth_getLogs returns [] without an error
 ]
 
 // this is stricter filtering used only when chain has more than 10 rpcs
