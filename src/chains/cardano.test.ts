@@ -1,27 +1,33 @@
 import * as path from "path";
 import {
-  DEFAULT_ENDPOINT, getEndpoint, getEndpointList, getProjectId, getProjectIds, parseAssetId, buildAssetId, decodeAssetName,
-  isStakeAddress, lovelaceToAda, getAssetDecimals, SHELLEY_SLOT_OFFSET,
-  getAssetSupply, getAdaBalance, getLatestBlock, getBlockAtTimestamp, getAddressAssets, getAsset,
+  DEFAULT_ENDPOINT, getEndpoint, getEndpointList, getApiKey, getApiKeys,
+  parseAssetId, buildAssetId, decodeAssetName, isStakeAddress, lovelaceToAda,
+  getAssetDecimals, SHELLEY_SLOT_OFFSET, Block,
+  getAddress, getAddressAssets, getAdaBalance, getTokenBalance,
+  getAddressUtxos, getAddressUtxosByAsset, getAddressTransactions,
+  getTxUtxos, getTxRedeemers, getTxMetadata, getScriptDatum,
+  getAsset, getAssetSupply, getAssetAddresses, getAccountAddresses,
+  getLatestBlock, getBlock, getBlockBySlot, getBlockAtTimestamp, getEpoch,
 } from "./cardano";
 
 const DJED = '8db269c3ec630e06ae29f74bc39edd1f87c819f1056206e879a1cd61446a65644d6963726f555344'
 const DJED_POLICY = '8db269c3ec630e06ae29f74bc39edd1f87c819f1056206e879a1cd61'
 const MINSWAP_POOL = 'addr1z8snz7c4974vzdpxu65ruphl3zjdvtxw8strf2c2tmqnxz2j2c79gy9l76sdg0xwhd7r0c0kna0tycz4y5s6mlenh8pq0xmsha'
+const FALLBACK_STAKE_ADDRESS = 'stake1u9ylzsgxaa6xctf4juup682ar3juj85n8tx3hthnljg47zctvm3rc'
 
 /**
- * Live tests need a Blockfrost key. When none is set, borrow the DefiLlama-Adapters default
+ * Live tests need a Demeter key. When none is set, borrow the DefiLlama-Adapters default
  * (sibling checkout) instead of pasting a key into this repo; skip the live suite otherwise.
  */
-function ensureProjectId(): boolean {
-  if (process.env.BLOCKFROST_PROJECT_ID) return true
+function ensureApiKey(): boolean {
+  if (process.env.DEMETER_API_KEY || process.env.SDK_DEMETER_API_KEY || process.env.LLAMA_SDK_DEMETER_API_KEY) return true
   try {
     const adaptersEnv = path.resolve(__dirname, '../../../adapters/projects/helper/env.js')
     const { getEnv } = require(adaptersEnv)
-    const key = getEnv('BLOCKFROST_PROJECT_ID')
-    if (key) process.env.BLOCKFROST_PROJECT_ID = key
+    const key = getEnv('DEMETER_API_KEY')
+    if (key) process.env.DEMETER_API_KEY = key
   } catch (e) { /* adapters checkout not available */ }
-  return !!process.env.BLOCKFROST_PROJECT_ID
+  return !!process.env.DEMETER_API_KEY
 }
 
 describe('chains.cardano pure helpers', () => {
@@ -57,7 +63,7 @@ describe('chains.cardano pure helpers', () => {
   })
 
   test('isStakeAddress / lovelaceToAda', () => {
-    expect(isStakeAddress('stake1u9ylzsgxaa6xctf4juup682ar3juj85n8tx3hthnljg47zctvm3rc')).toBe(true)
+    expect(isStakeAddress(FALLBACK_STAKE_ADDRESS)).toBe(true)
     expect(isStakeAddress(MINSWAP_POOL)).toBe(false)
     expect(lovelaceToAda('2500000')).toBe(2.5)
     expect(lovelaceToAda(BigInt(1000000))).toBe(1)
@@ -77,7 +83,10 @@ describe('chains.cardano pure helpers', () => {
 
 describe('chains.cardano config', () => {
   const saved: Record<string, string | undefined> = {}
-  const keys = ['BLOCKFROST_PROJECT_ID', 'SDK_BLOCKFROST_PROJECT_ID', 'LLAMA_SDK_BLOCKFROST_PROJECT_ID', 'CARDANO_BLOCKFROST', 'SDK_CARDANO_BLOCKFROST', 'LLAMA_SDK_CARDANO_BLOCKFROST']
+  const keys = [
+    'DEMETER_API_KEY', 'SDK_DEMETER_API_KEY', 'LLAMA_SDK_DEMETER_API_KEY',
+    'CARDANO_BLOCKFROST', 'SDK_CARDANO_BLOCKFROST', 'LLAMA_SDK_CARDANO_BLOCKFROST',
+  ]
 
   beforeEach(() => {
     keys.forEach(k => { saved[k] = process.env[k]; delete process.env[k] })
@@ -89,36 +98,45 @@ describe('chains.cardano config', () => {
     })
   })
 
-  test('getProjectId throws when the env var is missing', () => {
-    expect(() => getProjectId()).toThrow(/BLOCKFROST_PROJECT_ID/)
-    process.env.BLOCKFROST_PROJECT_ID = 'test-key'
-    expect(getProjectId()).toBe('test-key')
-    process.env.BLOCKFROST_PROJECT_ID = ' , '
-    expect(() => getProjectId()).toThrow(/BLOCKFROST_PROJECT_ID/)
+  test('getApiKey throws when the env var is missing', () => {
+    expect(() => getApiKey()).toThrow(/DEMETER_API_KEY/)
+    process.env.DEMETER_API_KEY = 'test-key'
+    expect(getApiKey()).toBe('test-key')
+    process.env.DEMETER_API_KEY = ' , '
+    expect(() => getApiKey()).toThrow(/DEMETER_API_KEY/)
   })
 
-  test('BLOCKFROST_PROJECT_ID accepts a comma separated list, getProjectId picks one at random', () => {
-    process.env.BLOCKFROST_PROJECT_ID = 'keya, keyb,,keyc '
-    expect(getProjectIds()).toEqual(['keya', 'keyb', 'keyc'])
+  test('DEMETER_API_KEY accepts a comma separated list, getApiKey picks one at random', () => {
+    process.env.DEMETER_API_KEY = 'keya, keyb,,keyc '
+    expect(getApiKeys()).toEqual(['keya', 'keyb', 'keyc'])
     const picked = new Set<string>()
-    for (let i = 0; i < 200; i++) picked.add(getProjectId())
+    for (let i = 0; i < 200; i++) picked.add(getApiKey())
     expect([...picked].sort()).toEqual(['keya', 'keyb', 'keyc'])
   })
 
-  test('endpoint defaults to Blockfrost mainnet, CARDANO_BLOCKFROST entries come first', () => {
+  test('endpoint defaults to Demeter mainnet, CARDANO_BLOCKFROST entries come first', () => {
     expect(getEndpoint()).toBe(DEFAULT_ENDPOINT)
-    process.env.CARDANO_BLOCKFROST = 'https://a.example/v0, https://b.example/v0'
-    expect(getEndpointList()).toEqual(['https://a.example/v0', 'https://b.example/v0', DEFAULT_ENDPOINT])
-    expect(getEndpoint()).toBe('https://a.example/v0')
+    process.env.CARDANO_BLOCKFROST = 'https://a.example, https://b.example'
+    expect(getEndpointList()).toEqual(['https://a.example', 'https://b.example', DEFAULT_ENDPOINT])
+    expect(getEndpoint()).toBe('https://a.example')
     delete process.env.CARDANO_BLOCKFROST
     expect(getEndpoint()).toBe(DEFAULT_ENDPOINT)
   })
 })
 
-const liveDescribe = ensureProjectId() ? describe : describe.skip
+const liveDescribe = ensureApiKey() ? describe : describe.skip
 
-liveDescribe('chains.cardano live (Blockfrost)', () => {
+liveDescribe('chains.cardano live (Demeter)', () => {
   jest.setTimeout(60_000)
+
+  // Shared fixtures populated by earlier 1-request tests to avoid extra lookups
+  let sampleStakeAddress: string | undefined
+  let sampleNativeAsset: string | undefined
+  let sampleTxHash: string | undefined
+  let sampleDatumHash: string | undefined
+  let latestBlock: Block | undefined
+
+  // --- assets ---
 
   test('getAssetSupply for DJED', async () => {
     const { supply, decimals } = await getAssetSupply({ assetId: DJED })
@@ -131,9 +149,29 @@ liveDescribe('chains.cardano live (Blockfrost)', () => {
     expect(await getAsset({ assetId: DJED_POLICY + 'deadbeef' })).toBeNull()
   })
 
-  test('getAdaBalance for a Minswap pool script address', async () => {
+  test('getAssetAddresses (first page only)', async () => {
+    const holders = await getAssetAddresses({ assetId: DJED, maxPages: 1 })
+    expect(Array.isArray(holders)).toBe(true)
+    expect(holders.length).toBeGreaterThan(0)
+    expect(typeof holders[0].address).toBe('string')
+    expect(holders[0].quantity).toMatch(/^\d+$/)
+  })
+
+  // --- addresses ---
+
+  test('getAddress for a Minswap pool script address', async () => {
+    const info = await getAddress({ address: MINSWAP_POOL })
+    expect(info).not.toBeNull()
+    expect(info!.address).toBe(MINSWAP_POOL)
+    expect(Array.isArray(info!.amount)).toBe(true)
+    if (info!.stake_address) sampleStakeAddress = info!.stake_address
+  })
+
+  test('getAdaBalance and getTokenBalance', async () => {
     const balance = await getAdaBalance({ address: MINSWAP_POOL })
     expect(balance).toMatch(/^\d+$/)
+    const missing = await getTokenBalance({ address: MINSWAP_POOL, asset: DJED_POLICY + 'deadbeef' })
+    expect(missing).toBe('0')
   })
 
   test('getAddressAssets returns an array with lovelace', async () => {
@@ -142,11 +180,103 @@ liveDescribe('chains.cardano live (Blockfrost)', () => {
     expect(assets.some(i => i.unit === 'lovelace')).toBe(true)
   })
 
+  test('getAddressUtxos (first page only)', async () => {
+    const utxos = await getAddressUtxos({ address: MINSWAP_POOL, maxPages: 1 })
+    expect(Array.isArray(utxos)).toBe(true)
+    expect(utxos.length).toBeGreaterThan(0)
+    expect(typeof utxos[0].tx_hash).toBe('string')
+    sampleNativeAsset = utxos.flatMap(u => u.amount).find(a => a.unit !== 'lovelace')?.unit
+    sampleDatumHash = utxos.find(u => u.data_hash)?.data_hash ?? undefined
+  })
+
+  test('getAddressUtxosByAsset (first page only)', async () => {
+    const asset = sampleNativeAsset ?? DJED
+    const utxos = await getAddressUtxosByAsset({ address: MINSWAP_POOL, asset, maxPages: 1 })
+    expect(Array.isArray(utxos)).toBe(true)
+    if (sampleNativeAsset) {
+      expect(utxos.length).toBeGreaterThan(0)
+      expect(utxos[0].amount.some(a => a.unit === asset)).toBe(true)
+    }
+  })
+
+  test('getAddressTransactions (first page only)', async () => {
+    const txs = await getAddressTransactions({ address: MINSWAP_POOL, order: 'desc', maxPages: 1 })
+    expect(Array.isArray(txs)).toBe(true)
+    expect(txs.length).toBeGreaterThan(0)
+    expect(typeof txs[0].tx_hash).toBe('string')
+    sampleTxHash = txs[0].tx_hash
+  })
+
+  // --- transactions & scripts ---
+
+  test('getTxUtxos', async () => {
+    if (!sampleTxHash) {
+      const txs = await getAddressTransactions({ address: MINSWAP_POOL, order: 'desc', maxPages: 1 })
+      sampleTxHash = txs[0].tx_hash
+    }
+    const tx = await getTxUtxos({ txHash: sampleTxHash })
+    expect(tx.hash).toBe(sampleTxHash)
+    expect(Array.isArray(tx.inputs)).toBe(true)
+    expect(Array.isArray(tx.outputs)).toBe(true)
+  })
+
+  test('getTxRedeemers', async () => {
+    if (!sampleTxHash) {
+      const txs = await getAddressTransactions({ address: MINSWAP_POOL, order: 'desc', maxPages: 1 })
+      sampleTxHash = txs[0].tx_hash
+    }
+    const redeemers = await getTxRedeemers({ txHash: sampleTxHash })
+    expect(Array.isArray(redeemers)).toBe(true)
+  })
+
+  test('getTxMetadata', async () => {
+    if (!sampleTxHash) {
+      const txs = await getAddressTransactions({ address: MINSWAP_POOL, order: 'desc', maxPages: 1 })
+      sampleTxHash = txs[0].tx_hash
+    }
+    const metadata = await getTxMetadata({ txHash: sampleTxHash })
+    expect(Array.isArray(metadata)).toBe(true)
+  })
+
+  test('getScriptDatum returns null for unknown hash (and json_value when present)', async () => {
+    expect(await getScriptDatum({ datumHash: '0'.repeat(64) })).toBeNull()
+    if (sampleDatumHash) {
+      const datum = await getScriptDatum({ datumHash: sampleDatumHash })
+      expect(datum).not.toBeNull()
+      expect(datum).toHaveProperty('json_value')
+    }
+  })
+
+  // --- accounts ---
+
+  test('getAccountAddresses (first page only)', async () => {
+    const stakeAddress = sampleStakeAddress ?? FALLBACK_STAKE_ADDRESS
+    const addresses = await getAccountAddresses({ stakeAddress, maxPages: 1 })
+    expect(Array.isArray(addresses)).toBe(true)
+    expect(addresses.length).toBeGreaterThan(0)
+  })
+
+  // --- blocks & epochs ---
+
   test('getLatestBlock', async () => {
     const block = await getLatestBlock()
     expect(block.number).toBeGreaterThan(0)
     expect(block.timestamp).toBeGreaterThan(1596059091)
     expect(typeof block.hash).toBe('string')
+    latestBlock = block
+  })
+
+  test('getBlock and getBlockBySlot', async () => {
+    const ref = latestBlock ?? await getLatestBlock()
+    const byHeight = await getBlock({ hashOrNumber: ref.number })
+    expect(byHeight?.hash).toBe(ref.hash)
+    const bySlot = await getBlockBySlot({ slot: ref.slot })
+    expect(bySlot?.hash).toBe(ref.hash)
+  })
+
+  test('getEpoch', async () => {
+    const epoch = await getEpoch()
+    expect(epoch.epoch).toBeGreaterThan(0)
   })
 
   test('getBlockAtTimestamp returns the last block at or before the timestamp', async () => {
