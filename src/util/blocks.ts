@@ -425,6 +425,12 @@ function getChainBlockTimeCache(chain: string) {
 
 // every lookup scans all the cached blocks of its chain without yielding, so an unlimited cache ends up blocking a long running process
 const maxCachedBlocksPerChain = 5_000
+// lookups answered from the cache add no block, so a saved file over the limit has to be cut down here
+for (const chain in blockTimeCache) {
+  const blocks = Object.entries(blockTimeCache[chain])
+  if (blocks.length > maxCachedBlocksPerChain) blockTimeCache[chain] = Object.fromEntries(blocks.slice(-maxCachedBlocksPerChain))
+}
+
 // object keys are sorted by block number, this keeps the order in which blocks were added
 const cachedBlockNumbers: {
   [chain: string]: Set<number> | undefined
@@ -436,8 +442,8 @@ function addBlockToCache(chain: string, block: TimestampBlock) {
   const numbers = cachedBlockNumbers[chain] ??= new Set(Object.keys(cache).map(Number))
   cache[number] = { number, timestamp, }
   numbers.add(number)
-  for (const oldest of numbers) {
-    if (numbers.size <= maxCachedBlocksPerChain) break
+  if (numbers.size > maxCachedBlocksPerChain) {
+    const [oldest] = numbers
     numbers.delete(oldest)
     delete cache[oldest]
   }

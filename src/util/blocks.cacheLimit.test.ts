@@ -64,12 +64,21 @@ describe('block cache limit', () => {
     expect(mockRequests).toEqual([head - 9])
   })
 
-  test('cuts down a cache file that is already over the limit', async () => {
-    mockCache = { ethereum: {} }
-    for (let n = head - 3 * limit; n < head; n++) mockCache.ethereum[n] = { number: n, timestamp: tsOf(n) }
-    await loadBlocks().getTimestamp(head, 'ethereum')
+  test('cuts down a cache file that is over the limit before the first lookup', async () => {
+    mockCache = { ethereum: {}, polygon: {} }
+    for (let n = head - 3 * limit; n <= head; n++) mockCache.ethereum[n] = { number: n, timestamp: tsOf(n) }
+    for (let n = head - limit + 1; n <= head; n++) mockCache.polygon[n] = { number: n, timestamp: tsOf(n) }
+    const blocks = loadBlocks()
+
+    const number = head - 100
+    expect((await blocks.lookupBlock(tsOf(number), { chain: 'ethereum', allowedTimeRange: 0 })).block).toBe(number)
+    expect(mockRequests).toEqual([]) // answered from the cache, so no block was added
     expect(cachedCount('ethereum')).toBe(limit)
-    expect(mockCache.ethereum[head]).toEqual({ number: head, timestamp: tsOf(head) })
+    expect(mockCache.ethereum[head - limit + 1]).toBeDefined()
+    expect(cachedCount('polygon')).toBe(limit) // exactly at the limit, nothing to drop
+
+    await blocks.getTimestamp(head + 1, 'ethereum')
+    expect(cachedCount('ethereum')).toBe(limit)
   })
 
   test('exact lookups stay right while the cache is full', async () => {
