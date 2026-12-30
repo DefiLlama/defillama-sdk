@@ -131,6 +131,27 @@ describe('chains.aptos indexer (mocked)', () => {
     expect(urls).toEqual(['https://idx1.example.com/v1/graphql', 'https://idx2.example.com/v1/graphql'])
   })
 
+  test('APTOS_API_KEY accepts a comma separated list and rotates keys across retries', async () => {
+    delete process.env.APTOS_API_KEY
+    expect(aptos.getApiKeyList()).toEqual([])
+    process.env.APTOS_API_KEY = ' , '
+    expect(aptos.getApiKeyList()).toEqual([])
+
+    process.env.APTOS_INDEXER = 'https://idx1.example.com/v1/graphql'
+    process.env.APTOS_API_KEY = 'key1, key2,,key3, key4 '
+    expect(aptos.getApiKeyList()).toEqual(['key1', 'key2', 'key3', 'key4'])
+
+    const authHeaders: string[] = []
+    postSpy = jest.spyOn(axios, 'post').mockImplementation(async (_url: any, _body: any, config: any) => {
+      authHeaders.push(config.headers.Authorization)
+      if (authHeaders.length < 4) throw Object.assign(new Error('rate limit'), { response: { status: 429 } })
+      return { data: { data: { ok: true } } }
+    })
+    await expect(aptos.indexerQuery({ query: '{ ok }' })).resolves.toEqual({ ok: true })
+    expect(new Set(authHeaders)).toEqual(new Set(['Bearer key1', 'Bearer key2', 'Bearer key3', 'Bearer key4']))
+    expect(authHeaders).toHaveLength(4)
+  })
+
   test('graphql errors fail fast, rate-limit errors are retried', async () => {
     let calls = 0
     postSpy = jest.spyOn(axios, 'post').mockImplementation(async () => {

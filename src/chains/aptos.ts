@@ -12,8 +12,10 @@
  * - dimension-adapters `helpers/aptos.ts` (getResources, view, getCoinSupply, octasToApt, getVersionFromTimestamp)
  *
  * All endpoints resolve through `rpc.getEndpoints`, so `APTOS_RPC` / `MOVE_RPC` (comma separated
- * for fallbacks) override the defaults. An optional `<CHAIN>_API_KEY` (e.g. `APTOS_API_KEY`) is sent
- * as a bearer token. Requests the primary answers with 410 `block_pruned` / `version_pruned` are
+ * for fallbacks) override the defaults. An optional `<CHAIN>_API_KEY` (e.g. `APTOS_API_KEY`, single
+ * key or comma separated list) is sent as a bearer token, picking a random start key per request
+ * and rotating to the next key on retries. Requests the primary answers with 410 `block_pruned` /
+ * `version_pruned` are
  * retried on the archival endpoint (`<CHAIN>_ARCHIVAL_RPC`, default `archive.mainnet.aptoslabs.com`).
  * Timestamp -> version lookups use a REST binary search over block heights instead of the
  * aptoslabs indexer GraphQL API, so they work on any full node and on Movement.
@@ -166,9 +168,14 @@ export function getIndexerEndpointList({ chain }: ChainOptions = {}): string[] {
   }
 }
 
-function getHeaders(chain: string): Record<string, string> {
+/** API keys from `<CHAIN>_API_KEY` (comma separated); empty when unset. */
+export function getApiKeyList({ chain }: ChainOptions = {}): string[] {
+  chain = resolveChain(chain)
+  return (getEnvValue(`${chain.toUpperCase()}_API_KEY`) ?? '').split(',').map(i => i.trim()).filter(Boolean)
+}
+
+function getHeaders(apiKey?: string): Record<string, string> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' }
-  const apiKey = getEnvValue(`${chain.toUpperCase()}_API_KEY`)
   if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`
   return headers
 }
@@ -231,12 +238,14 @@ async function requestOn(endpoints: string[], options: InternalRequest): Promise
   const chain = resolveChain(options.chain)
   const limiter = getLimiter(options.limiterKey ?? chain.toUpperCase(), 10)
   const { method, path, params, body, allowNotFound, withMetadata, validate, timeout = DEFAULT_TIMEOUT } = options
-  const headers = getHeaders(chain)
-  const config = { timeout, headers, params }
+  const apiKeys = getApiKeyList({ chain })
+  const keyStart = apiKeys.length > 1 ? Math.floor(Math.random() * apiKeys.length) : 0
 
   const res = await withRetry(async (attempt) => {
     const base = endpoints[attempt % endpoints.length]
     const url = joinUrl(base, path)
+    const apiKey = apiKeys.length ? apiKeys[(keyStart + attempt) % apiKeys.length] : undefined
+    const config = { timeout, headers: getHeaders(apiKey), params }
     return limiter(async () => {
       let response
       try {
@@ -263,7 +272,7 @@ async function requestOn(endpoints: string[], options: InternalRequest): Promise
     })
   }, {
     label: `${chain} ${method.toUpperCase()} ${(path || shortUrl(endpoints[0])).split('?')[0].slice(0, 80)}`,
-    retries: options.retries ?? Math.max(3, endpoints.length),
+    retries: options.retries ?? Math.max(3, endpoints.length, apiKeys.length),
     shouldRetry: options.shouldRetry ?? isRetryableError,
   })
 
