@@ -17,7 +17,9 @@ const HEALTH_CHECK_SAMPLE_REGULAR = 5;
 const HEALTH_CHECK_SAMPLE_ARCHIVAL = 2;
 const REVERT_PATTERN = /revert|invalid opcode|invalid jump|stack underflow|stack overflow|bad instruction/i;
 const RATE_LIMIT_PATTERN = /\b429\b|rate limit|too many requests|throttl/i;
-const DEPRIORITIZED_RPC_PATTERN = /rpc\.thirdweb\.com/i;
+// keyless public thirdweb endpoints only (the url ends at the host): `<id>.rpc.thirdweb.com/<clientId>` is somebody's own
+// keyed endpoint set through <CHAIN>_RPC and keeps the position it was given
+const DEPRIORITIZED_RPC_PATTERN = /rpc\.thirdweb\.com\/?$/i;
 
 function getCooldownMs(e: any): number {
   const status = e?.response?.status
@@ -153,6 +155,7 @@ export class LlamaProvider extends FallbackProvider {
     const pendingUrls = new Set<string>(toCheck.map(p => p.url))
     const quorumTarget = Math.min(HEALTH_CHECK_FAST_QUORUM, toCheck.length)
     let readyResolved = false
+    let regularAnswered = 0
     let medianBlockValue: number | undefined
     let graceTimer: ReturnType<typeof setTimeout> | undefined
     let resolveEarly!: () => void
@@ -168,6 +171,8 @@ export class LlamaProvider extends FallbackProvider {
 
     const maybeTriggerGrace = () => {
       if (readyResolved || graceTimer || Object.keys(currentBlocks).length < quorumTarget || pendingUrls.size === 0) return
+      // Never exit early before at least one regular RPC has answered, or this.rpcs would be emptied and fall back to unchecked reserves.
+      if (regularOrder.size > 0 && regularAnswered === 0) return
       graceTimer = setTimeout(() => {
         graceTimer = undefined
         if (!readyResolved) resolveEarly()
@@ -224,6 +229,7 @@ export class LlamaProvider extends FallbackProvider {
         const block = await httpRPC.getBlockNumber(url, { retries, timeoutEnvKey: 'LLAMA_PROVIDER_RPC_HEALTH_CHECK_TIMEOUT', defaultTimeout: '8000' })
         pendingUrls.delete(url)
         currentBlocks[url] = block
+        if (regularOrder.has(url)) regularAnswered++
         if (readyResolved) {
           // Straggler finished after early quorum: only admit if in sync with the established median,
           // restoring its original slot so the primary RPC stays at index 0.
@@ -405,7 +411,8 @@ export class LlamaProvider extends FallbackProvider {
       // Keep rate-limited public thirdweb endpoints behind healthy RPCs even when listed first.
       runners.splice(healthyTailCount, 0, primaryRunner)
     } else if (noPlayingAround || healthyTailCount === 0) {
-      // primary first when it is llama.fi or alchemy, or when only deprioritized, cooling or unchecked RPCs are left behind it
+      // if primary runner is llama.fi or alchemy, try it first. Same when no healthy verified rpc is left to go ahead of it:
+      // what follows is deprioritized, cooling down or an unchecked reserve, and none of those may be tried before the primary
       runners.unshift(primaryRunner)
     } else {
       // add it as second runner

@@ -64,28 +64,40 @@ function flushCoalesceBucket(providerBuckets: Map<string, CoalesceBucket>, bucke
     for (let i = 0; i < entry.encodedCalls.length; i++) mergedCalls.push(entry.encodedCalls[i])
   }
 
+  // Isolate batch failures: retry each caller independently so one bad/gas-heavy caller never breaks peers.
+  const retryEachSolo = () => {
+    for (const entry of entries) {
+      entry.executeSolo().then(entry.resolve, entry.reject)
+    }
+  }
+
   const executeMerged = () => executeTryAggregate(provider, multicallAddress, mergedCalls, chain, resolvedBlock)
   executeMerged().catch((e: any) => {
     if (e?.isPoolFailure) return executeMerged() // one shared retry instead of one per caller
     throw e
   }).then(
     (returnValues) => {
-      let offset = 0
-      for (const entry of entries) {
-        const end = offset + entry.encodedCalls.length
-        entry.resolve(returnValues.slice(offset, end))
-        offset = end
+      // split first, resolve after: an answer that cannot be split per caller (wrong number of results, broken payload)
+      // sends every caller to its own request instead of leaving some of them pending forever or handing a caller
+      // the results of another one
+      const slices: any[][] = []
+      try {
+        if (returnValues.length !== mergedCalls.length)
+          throw new Error(`merged multicall returned ${returnValues.length} results for ${mergedCalls.length} calls`)
+        let offset = 0
+        for (const entry of entries) {
+          const end = offset + entry.encodedCalls.length
+          slices.push(returnValues.slice(offset, end))
+          offset = end
+        }
+      } catch (e) {
+        return retryEachSolo()
       }
+      for (let i = 0; i < entries.length; i++) entries[i].resolve(slices[i])
     },
     (e: any) => {
-      if (e?.isPoolFailure) {
-        for (const entry of entries) entry.reject(e)
-        return
-      }
-      // Isolate batch failures: retry each caller independently so one bad/gas-heavy caller never breaks peers.
-      for (const entry of entries) {
-        entry.executeSolo().then(entry.resolve, entry.reject)
-      }
+      if (!e?.isPoolFailure) return retryEachSolo()
+      for (const entry of entries) entry.reject(e)
     }
   )
 }

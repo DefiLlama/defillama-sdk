@@ -89,7 +89,7 @@ describe('block cache limit', () => {
 
     mockRequests = []
     await Promise.all([getTimestamp(head + 1, 'ethereum'), getTimestamp(head + 1, 'ethereum')])
-    expect(mockRequests).toEqual([head + 1, head + 1]) // both were asked for before either was cached
+    expect(mockRequests).toEqual([head + 1]) // concurrent calls for the same block dedupe into one request
     expect(cachedCount('ethereum')).toBe(limit)
     expect(mockCache.ethereum[head]).toBeUndefined() // added first
     expect(mockCache.ethereum[head - 1]).toBeDefined()

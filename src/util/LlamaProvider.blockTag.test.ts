@@ -285,7 +285,9 @@ test.each([HEAD, HEAD - 1])('a first numeric read at %s does not mark a tag-igno
 })
 
 test('probes custom Multicall3 address for chains like era instead of canonical address', async () => {
-  process.env.ERA_RPC = 'https://era-latest.example,https://era-archive.example'
+  // whitelisted, not ERA_RPC: that one is put in front of era's public rpcs, and with 15 rpcs, a shuffled tail and 7 attempts
+  // the archive rpc was only reached in some of the runs
+  process.env.ERA_WHITELISTED_RPC = 'https://era-latest.example,https://era-archive.example'
   const eraHead = 5_000_000
   try {
     nodes = {
@@ -300,6 +302,6 @@ test('probes custom Multicall3 address for chains like era instead of canonical 
     expect(probeCall).toBeDefined()
     expect(probeCall![1].params[0].to).toBe('0xF9cda624FBC7e059355ce98a31693d299FACd963')
   } finally {
-    delete process.env.ERA_RPC
+    delete process.env.ERA_WHITELISTED_RPC
   }
 })

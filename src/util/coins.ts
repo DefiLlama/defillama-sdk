@@ -23,6 +23,22 @@ const proApiKey = getEnvValue("INTERNAL_API_KEY")
 const bodySize = 150;
 const UNPRICED = Symbol("UNPRICED");
 
+// A key the coins api left out of a successful response. The api answers with whatever its redis layer had as soon as half
+// of the requested keys are found (server/coins servingLayer), so a missing key is no proof that the coin has no price: the
+// marker only saves the repeated lookups of one run, and the key is asked again once unpricedTTL has passed
+const unpricedTTL = 1000 * 60 * 2
+class Unpriced { constructor(public until: number) { } }
+
+// the cached coin data, undefined when the key has to be fetched, UNPRICED when it was asked a moment ago and had no price
+function readCachedCoin(cache: { [PK: string]: any }, pkNormalized: string): any {
+  const cached = cache[pkNormalized]
+  if (cached == null) return undefined
+  if (!(cached instanceof Unpriced)) return cached
+  if (cached.until > Date.now()) return UNPRICED
+  delete cache[pkNormalized]
+  return undefined
+}
+
 function getBodies(readKeys: string[], timestamp: number | "now") {
   const chunks = sliceIntoChunks(readKeys, bodySize);
   return chunks.map(chunk => {
@@ -126,7 +142,7 @@ async function getPricesData(
 
   for (const PK of readKeys) {
     const pkNormalized = PK.toLowerCase();
-    const pkData = priceCache[pkNormalized];
+    const pkData = readCachedCoin(priceCache, pkNormalized);
     if (pkData === UNPRICED) continue;
     if (pkData !== undefined) {
       aggregatedRes[PK] = { ...pkData, PK };
@@ -158,20 +174,21 @@ async function getPricesData(
       const data = dataType === "price" ? res.data.coins : res.data
 
       Object.entries(data).forEach(([PK, value]) => {
+        if (value == null) return // a null entry is a coin without data, same as a key that is missing
         const pkNormalized = PK.toLowerCase()
         priceCache[pkNormalized] = value ?? UNPRICED
       })
 
       body.coins.forEach((PK: string) => {
         const pkNormalized = PK.toLowerCase()
-        const coinData = priceCache[pkNormalized]
+        const coinData = readCachedCoin(priceCache, pkNormalized)
         if (coinData !== undefined && coinData !== UNPRICED) {
           for (const orig of originalsByNorm.get(pkNormalized) ?? [PK]) {
             aggregatedRes[orig] = { ...coinData, PK: orig }
           }
         } else if (coinData === undefined) {
-          // Cache confirmed unpriced keys (only after a successful response) until cache TTL clears
-          priceCache[pkNormalized] = UNPRICED;
+          // only after a successful response, and only for unpricedTTL
+          priceCache[pkNormalized] = new Unpriced(Date.now() + unpricedTTL);
         }
       })
     },
@@ -195,7 +212,7 @@ async function getPricesData(
   if (toWait.size) {
     await Promise.all(toWait);
     for (const pkNormalized of waitedNorms) {
-      const coinData = priceCache[pkNormalized];
+      const coinData = readCachedCoin(priceCache, pkNormalized);
       if (coinData !== undefined && coinData !== UNPRICED) {
         for (const orig of originalsByNorm.get(pkNormalized) ?? []) {
           aggregatedRes[orig] = { ...coinData, PK: orig };

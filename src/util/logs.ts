@@ -153,9 +153,9 @@ export async function getLogs(
     const baseOpts = { ...options, fromBlock, toBlock, skipIndexer: !indexerFillsCache, flatten: true };
     delete baseOpts.targets;
 
-    // On pure RPC paths (non-indexed / skipIndexer, non-cloud-cache, non-Tron, no explicit maxBlockRange),
-    // batch targets into address arrays (EIP-1474 eth_getLogs address: string[]) to cut RPC scans by up to 25x.
-    if (!indexerFillsCache && !cacheInCloud && !maxBlockRange && chain !== "tron" && targets.length > 1 && fromBlock <= toBlock) {
+    // On pure RPC paths (non-indexed / skipIndexer, non-cloud-cache, non-Tron, no explicit maxBlockRange,
+    // and full log objects so .address is present for per-target bucketing), batch targets into address arrays.
+    if (!indexerFillsCache && !cacheInCloud && !maxBlockRange && !keys.length && chain !== "tron" && targets.length > 1 && fromBlock <= toBlock) {
       const ordered: any[][] = new Array(targets.length);
       const uniqueLowerToIndices = new Map<string, number[]>();
       const uniqueTargets: Address[] = [];

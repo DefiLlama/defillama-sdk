@@ -256,11 +256,13 @@ test("imports", async () => {
     "isRpcCallCacheEnabled": [Function],
     "isRpcCallCacheErrorEnabled": [Function],
     "isRpcCallCacheHit": [Function],
+    "isRpcCallCacheInMemoryEnabled": [Function],
     "isRpcCallCacheRuleActive": [Function],
     "readRpcCallCache": [Function],
     "rpcCallCacheStats": {
       "errors": 0,
       "hits": 0,
+      "l1Hits": 0,
       "misses": 0,
       "writes": 0,
     },
