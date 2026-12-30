@@ -390,7 +390,7 @@ const blockServiceBucketSeconds = 60 // matches block-service default ROUND_SECO
 const blockServiceTimeout = 5_000
 const blockServiceMaxFailures = 3
 const blockServicePauseDuration = 1000 * 60 * 5 // after repeated failures, go straight to the local search for a while
-const blockServiceUnsupportedTtl = 1000 * 60 * 60 // remember chains block-service does not support (HTTP 400/404)
+const blockServiceUnsupportedTtl = 1000 * 60 * 60 // remember chains block-service does not support
 let blockServiceFailures = 0
 let blockServicePausedUntil = 0
 const blockServiceUnsupportedChains: { [chain: string]: number } = {}
@@ -415,13 +415,12 @@ async function lookupBlockFromService(timestamp: number, extraParams?: LookupBlo
     addBlockToCache(chain, { number: block, timestamp: blockTimestamp })
     return { block, number: block, timestamp: blockTimestamp }
   } catch (e: any) {
-    const status = e?.response?.status ?? e?.status
-    // 400/404 means this chain (or timestamp) is unsupported by block-service — never trip the global outage pause for all chains.
-    if (status === 400 || status === 404) {
-      if (/unknown|unsupported|not found/i.test(String(e?.response?.data?.error ?? e?.message ?? '')) || status === 404) {
-        blockServiceUnsupportedChains[chain] = Date.now() + blockServiceUnsupportedTtl
-      }
-      debugLog(`block-service does not cover ${chain} ${timestamp} (HTTP ${status}), falling back to local search`)
+    // a proxy in front of the service can also answer 404 while the service is down, so go by the service's own message
+    const isUnknownChain = /unknown (evm )?chain/i.test(e?.message)
+    if (isUnknownChain) blockServiceUnsupportedChains[chain] = Date.now() + blockServiceUnsupportedTtl
+    // the service is up and rejected this chain or timestamp, so don't count it towards the pause for all chains
+    if (isUnknownChain || e?.status === 400) {
+      debugLog(`block-service does not cover ${chain} ${timestamp}, falling back to local search: ${e?.message}`)
       return
     }
     if (++blockServiceFailures >= blockServiceMaxFailures) {
