@@ -357,6 +357,7 @@ export async function readRpcCallCache(chain: string, rule: RpcCallCacheRule, ca
       } catch (error) {
         onRedisError(error)
         for (const idx of missIndices) entries[idx] = undefined
+        if (!useL1) return entries
       }
     }
   }

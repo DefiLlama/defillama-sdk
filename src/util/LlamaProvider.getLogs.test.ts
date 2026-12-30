@@ -242,4 +242,42 @@ describe('LlamaProvider getLogs runner selection', () => {
     expect(called.slice(4).every(name => name.startsWith('regular'))).toBe(true)
     expect(called).toHaveLength(7)
   })
+
+  describe('order', () => {
+    const entry = (name: string) => ({ url: `https://${name}.example`, provider: new JsonRpcProvider(`https://${name}.example`) })
+    const filter = { fromBlock: 1, toBlock: 2, address: '0x0000000000000000000000000000000000000000', topics: [] }
+    const order = async (lists: { regular: string[], archive?: string[], reserveArchive?: string[], cooling?: string[] }) => {
+      const provider = new LlamaProvider({
+        providers: lists.regular.map(entry), archivalRPCs: (lists.archive ?? []).map(entry), chainId: 1, chainName: 'ethereum',
+      }, { cacheTimeout: 5_000, quorum: 1, eventQuorum: 1 })
+      provider.reserveArchivalRPCs = (lists.reserveArchive ?? []).map(entry)
+      for (const name of lists.cooling ?? []) provider.rpcCooldownUntil[`https://${name}.example`] = Date.now() + 60_000
+      const post = jest.spyOn(axios, 'post').mockReset().mockRejectedValue(new Error('missing trie node'))
+      await expect(provider.getLogs(filter)).rejects.toMatchObject({ llamaRPCError: true })
+      return post.mock.calls.map(([url]) => url.slice('https://'.length, -'.example'.length))
+    }
+
+    test('an unchecked archival RPC goes first when none is verified, unless it is failing', async () => {
+      expect(await order({ regular: ['a', 'b'], reserveArchive: ['x'] })).toEqual(['x', expect.any(String), expect.any(String)])
+      expect((await order({ regular: ['a', 'b'], reserveArchive: ['x'], cooling: ['x'] }))[0]).toBe('a')
+    })
+
+    test('an RPC that is both regular and archival keeps its archival place, and is tried once', async () => {
+      const called = await order({ regular: ['a', 'both', 'b'], archive: ['x'], reserveArchive: ['both'] })
+      expect(called.slice(0, 2)).toEqual(['x', 'both'])
+      expect(called).toHaveLength(4)
+    })
+
+    test('RPC_NO_PLAYING_AROUND keeps the configured order', async () => {
+      const before = process.env.RPC_NO_PLAYING_AROUND
+      process.env.RPC_NO_PLAYING_AROUND = 'true'
+      try {
+        const lists = { archive: ['x0', 'x1', 'x2'], reserveArchive: ['y0', 'y1'], regular: ['a', 'b'] } // 7 is the most it tries
+        for (let i = 0; i < 5; i++) expect(await order(lists)).toEqual([...lists.archive, ...lists.reserveArchive, ...lists.regular])
+      } finally {
+        if (before === undefined) delete process.env.RPC_NO_PLAYING_AROUND
+        else process.env.RPC_NO_PLAYING_AROUND = before
+      }
+    })
+  })
 })

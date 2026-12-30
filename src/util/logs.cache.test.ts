@@ -317,20 +317,24 @@ describe('multi-target RPC batching', () => {
 
   test('a range that ends before it starts returns nothing and writes no cache', async () => {
     cached.mockResolvedValue({})
-    const logs = await getLogs({ chain: 'cronos', targets: [T1, T2], topic, fromBlock: 5000, toBlock: 1000, skipIndexer: true })
-    expect(logs).toEqual([])
+    const options = { chain: 'cronos', targets: [T1, T2], topic, fromBlock: 5000, toBlock: 1000 }
+    expect(await getLogs({ ...options, skipIndexer: true })).toEqual([])
+    indexerEnabled.mockReturnValue(true)
+    expect(await getLogs({ ...options, flatten: false })).toEqual([[], []])
+    expect(indexerLogs).not.toHaveBeenCalled()
+    expect(cached).not.toHaveBeenCalled()
     expect(rpcLogs).not.toHaveBeenCalled()
     expect(saved).not.toHaveBeenCalled()
   })
 
   test('a batched target over the storage limit is trimmed in the cache but returned whole', async () => {
     cached.mockResolvedValue({})
-    jest.spyOn(console, 'log').mockImplementation(() => {})
+    const log = jest.spyOn(console, 'log').mockImplementation(() => {})
     const data = '0x' + 'ab'.repeat(1024 * 1024) // ~2MB per log, shared by reference
     const big = Array.from({ length: 160 }, (_, i) => ({ ...mkLog(T1, 500 + i), data }))
     rpcLogs.mockResolvedValue({ output: [...big, mkLog(T2, 510)] })
 
-    const grouped = await getLogs({ chain: 'cronos', targets: [T1, T2], topic, fromBlock: 500, toBlock: 700, flatten: false, skipIndexer: true })
+    const grouped = await getLogs({ chain: 'cronos', targets: [T1, T2], topic, fromBlock: 500, toBlock: 700, flatten: false, skipIndexer: true }).finally(() => log.mockRestore())
 
     expect(grouped[0]).toHaveLength(160)
     const [large, small] = saved.mock.calls.map(call => call[1].caches[0])

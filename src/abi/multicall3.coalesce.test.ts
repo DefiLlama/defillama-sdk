@@ -153,9 +153,13 @@ describe('multicall3 micro-batch coalescer', () => {
   const threeCallers = () => Promise.allSettled([1, 2, 3].map(() =>
     multiCall({ abi: DECIMALS, calls: [{ target: TOKEN_A }, { target: TOKEN_B }], chain: 'ethereum', skipCache: true } as any)))
 
-  test('retries once for all callers when every RPC is rate limited', async () => {
+  test.each([
+    ['rate limited', ['429 too many requests', 'rate-limit exceeded']],
+    ['over quota', ['monthly quota exceeded', 'daily request limit exceeded']],
+    ['refusing the key', ['Request failed with status code 401', 'invalid api key']],
+  ])('retries once for all callers when every RPC is %s', async (_name, messages) => {
     const providerCall = jest.fn(async () => {
-      throw { llamaRPCError: true, method: 'call', errors: [{ host: 'a', error: '429 too many requests' }, { host: 'b', error: 'rate limit exceeded', jsonRpcError: true }] }
+      throw { llamaRPCError: true, method: 'call', errors: messages.map(error => ({ host: 'a', error, jsonRpcError: true })) }
     })
     setProvider('ethereum', { call: providerCall } as any)
 

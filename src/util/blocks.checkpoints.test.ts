@@ -134,15 +134,41 @@ describe('blocks optimizations', () => {
     await expect(blocks.getBlock('solana' as any, 1_750_000_000)).rejects.toThrow(/No RPC provider available/)
     expect(mockGetBlock).not.toHaveBeenCalled()
 
-    // Stale head (200 minutes behind) should fail on 1st attempt and stay cached for subsequent calls
+    // Stalled chain (2 days behind) should fail on 1st attempt and stay cached for subsequent calls
     mockProviderNull = false
-    const staleTs = Math.floor(Date.now() / 1000) - 200 * 60
+    const staleTs = Math.floor(Date.now() / 1000) - 48 * 60 * 60
     mockGetBlock.mockResolvedValue({ number: 1000, timestamp: staleTs })
     await expect(blocks.getBlock('zilliqa' as any, Math.floor(Date.now() / 1000) - 600)).rejects.toThrow(/minutes behind/)
     expect(mockGetBlock).toHaveBeenCalledTimes(1)
 
     await expect(blocks.getBlock('zilliqa' as any, Math.floor(Date.now() / 1000) - 700)).rejects.toThrow(/minutes behind/)
     expect(mockGetBlock).toHaveBeenCalledTimes(1)
+  })
+
+  test('a head a few hours behind is asked for again, another rpc may be fine', async () => {
+    const blocks = loadBlocks()
+    const now = Math.floor(Date.now() / 1000)
+    mockGetBlock
+      .mockResolvedValueOnce({ number: 1000, timestamp: now - 200 * 60 })
+      .mockImplementation(async (h: number | string) => {
+        const number = h === 'latest' ? 2000 : Number(h)
+        return { number, timestamp: now - 10 - (2000 - number) * 2 }
+      })
+    const block = await blocks.getBlock('zilliqa' as any, now - 600)
+    expect(Math.abs(block.timestamp - (now - 600))).toBeLessThan(3600)
+  })
+
+  test('up to an hour before the first block returns it, an exact lookup and anything earlier fail', async () => {
+    const blocks = loadBlocks()
+    mockGetBlock.mockImplementation(async (h: number | string) => {
+      const n = h === 'latest' ? 4_000_000 : Number(h)
+      return { number: n, timestamp: 1_700_000_000 + Math.round((n - 1) * (Math.floor(Date.now() / 1000) - 10 - 1_700_000_000) / 3_999_999) }
+    })
+    const launch = 1_700_000_000
+    const early = await blocks.lookupBlock(launch - 1000, { chain: 'testchain' as any })
+    expect(early.block).toBeLessThanOrEqual(100)
+    await expect(blocks.lookupBlock(launch - 3700, { chain: 'testchain' as any })).rejects.toThrow(/before the earliest available block/)
+    await expect(blocks.lookupBlock(launch - 1, { chain: 'testchain' as any, allowedTimeRange: 0 })).rejects.toThrow(/before the earliest available block/)
   })
 
   test('recovers cleanly when a pruned node horizon is above a static checkpoint', async () => {

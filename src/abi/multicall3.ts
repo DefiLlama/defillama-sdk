@@ -77,13 +77,11 @@ function flushCoalesceBucket(providerBuckets: Map<string, CoalesceBucket>, bucke
     throw e
   }).then(
     (returnValues) => {
-      // split first, resolve after: an answer that cannot be split per caller (wrong number of results, broken payload)
+      // split first, resolve after: an answer that cannot be split per caller (broken payload)
       // sends every caller to its own request instead of leaving some of them pending forever or handing a caller
       // the results of another one
       const slices: any[][] = []
       try {
-        if (returnValues.length !== mergedCalls.length)
-          throw new Error(`merged multicall returned ${returnValues.length} results for ${mergedCalls.length} calls`)
         let offset = 0
         for (const entry of entries) {
           const end = offset + entry.encodedCalls.length

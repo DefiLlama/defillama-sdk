@@ -43,7 +43,7 @@ const notAboutRange = [
   /unauthor/i,
   /(?:invalid|missing|wrong|bad|no) api ?key/i,
   /api ?key (?:is )?(?:invalid|missing|required|not valid|not found)/i,
-  /rate ?limit/i,
+  /rate[- ]?limit/i,
   /requests? per (?:second|minute|sec|min)\b/i,
   /too many requests/i,
   /personal token/i,

@@ -318,10 +318,12 @@ test('the only verified RPC goes before unchecked reserves and cooling RPCs', as
 
 test.each([
   { message: 'rate limit exceeded', coolsDown: true },
+  { message: 'daily request limit exceeded', coolsDown: true },
+  { message: 'Your app has exceeded its capacity', code: 429, coolsDown: true },
   { message: 'execution reverted: rate limit exceeded', coolsDown: false },
   { message: 'insufficient funds: have 14290', coolsDown: false },
-])('a JSON-RPC error "$message" cools the RPC down: $coolsDown', async ({ message, coolsDown }) => {
-  badResponse = () => ({ data: { jsonrpc: '2.0', id: 1, error: { code: -32005, message } } })
+])('a JSON-RPC error "$message" cools the RPC down: $coolsDown', async ({ message, coolsDown, code = -32005 }) => {
+  badResponse = () => ({ data: { jsonrpc: '2.0', id: 1, error: { code, message } } })
   const p = provider()
   p.rpcCooldownUntil = {}
   expect(await p.call({ to: TARGET, data: '0x02' })).toBe(RESULT)

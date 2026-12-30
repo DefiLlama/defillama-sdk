@@ -1,6 +1,7 @@
 import { ethers } from "ethers"
 import { DEBUG_ENABLED, debugLog } from "../util/debugLog"
 import { getMaxParallelRequests } from "../util/env"
+import { RATE_LIMIT_PATTERN } from "../util/rpcErrors"
 
 const COUNTERS: Record<string, Counter> = {}
 
@@ -69,14 +70,17 @@ export function isContractRevert(e: any): boolean {
   return e.code === 'CALL_EXCEPTION' // ethers provider registered through setProvider
 }
 
-const rpcOutagePattern = /\b429\b|rate ?limit|too many requests|throttl|\b503\b|ECONNREFUSED|ENOTFOUND/i
+const rpcRefusedPattern = /\b503\b|ECONNREFUSED|ENOTFOUND|status code 40[13]\b|unauthori[sz]ed|forbidden|api ?key/i
 
 // true when no rpc could take the request at all, so sending it again in smaller pieces only adds load. Timeouts and
 // other 5xx are left out on purpose: a batch that is too heavy fails that way too, and splitting it helps
 export function isRpcPoolFailure(e: any): boolean {
   if (e?.llamaRPCError)
     return Array.isArray(e.errors) && e.errors.length > 0 && !isContractRevert(e)
-      && e.errors.every((i: any) => rpcOutagePattern.test(String(i?.error?.message ?? i?.error)))
+      && e.errors.every((i: any) => {
+        const message = String(i?.error?.message ?? i?.error)
+        return RATE_LIMIT_PATTERN.test(message) || rpcRefusedPattern.test(message)
+      })
   return /No RPCs available/i.test(String(e?.message))
 }
 

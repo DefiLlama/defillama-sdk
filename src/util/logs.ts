@@ -14,6 +14,7 @@ import { ENV_CONSTANTS } from "./env";
 import { getHash, tronToEvmAddress } from "./common";
 import { enrichEthersArgsWithNamedProperties, padTopic32 } from "./logs.decode.shared";
 import { getErrorEntries, getErrorText, isNotAboutRange, isRangeTooWideError } from "./logs.range";
+import { RATE_LIMIT_PATTERN } from "./rpcErrors";
 
 const currentVersion = "v3";
 
@@ -21,7 +22,6 @@ const BLOCK_BUFFER = 10;
 const EVM_ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
 const RPC_MULTI_TARGET_CHUNK = 25;
 const MULTI_TARGET_FALLBACK_RE = /invalid|array|address|param|unmarshal|expected string|decode|\b400\b|bad request|not supported|limit|exceed|too many|large|result|timeout/i;
-const RPC_QUOTA_RE = /quota|compute units|(?:daily|monthly|request) (?:request )?limit/i;
 
 // one rpc rejecting the address list or the size of the answer is enough, but when every rpc is down, rate limited or
 // refusing the key, asking again for each target only multiplies the failing requests
@@ -29,7 +29,7 @@ function shouldFallbackMultiTargetToSingle(e: any): boolean {
   if (isRangeTooWideError(e)) return true;
   return getErrorEntries(e).some((entry) => {
     const text = getErrorText(entry);
-    return !isNotAboutRange(text) && !RPC_QUOTA_RE.test(text) && MULTI_TARGET_FALLBACK_RE.test(text);
+    return !isNotAboutRange(text) && !RATE_LIMIT_PATTERN.test(text) && MULTI_TARGET_FALLBACK_RE.test(text);
   });
 }
 
@@ -127,6 +127,7 @@ export async function getLogs(
   if (onlyIndexer && !isIndexerEnabled(chain))
     throw new Error("onlyIndexer is true, but indexer is not enabled");
 
+  if (fromBlock > toBlock) return targets?.length && !flatten ? targets.map(() => []) : [];
 
   const indexerFillsCache = cacheInCloud && !skipIndexer && isIndexerEnabled(chain);
 
@@ -155,7 +156,7 @@ export async function getLogs(
 
     // On pure RPC paths (non-indexed / skipIndexer, non-cloud-cache, non-Tron, no explicit maxBlockRange,
     // and full log objects so .address is present for per-target bucketing), batch targets into address arrays.
-    if (!indexerFillsCache && !cacheInCloud && !maxBlockRange && !keys.length && chain !== "tron" && targets.length > 1 && fromBlock <= toBlock) {
+    if (!indexerFillsCache && !cacheInCloud && !maxBlockRange && !keys.length && chain !== "tron" && targets.length > 1) {
       const ordered: any[][] = new Array(targets.length);
       const uniqueLowerToIndices = new Map<string, number[]>();
       const uniqueTargets: Address[] = [];

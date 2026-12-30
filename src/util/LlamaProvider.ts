@@ -1,5 +1,6 @@
 import { AbstractProvider, AddressLike, Block, BlockTag, FallbackProvider, Filter, FilterByBlockHash, JsonRpcProvider, Log, TransactionRequest } from "ethers";
 import providerList from '../providers.json'
+import { RATE_LIMIT_PATTERN } from './rpcErrors'
 import { getArchivalRPCs, getChainId, getChainRPCs, getEnvValue, getWhitelistedRPCs, ENV_CONSTANTS } from './env';
 import { debugLog, debugTable } from './debugLog';
 import { Chain } from "../types";
@@ -16,15 +17,17 @@ const HEALTH_CHECK_GRACE_MS = 1_500;
 const HEALTH_CHECK_SAMPLE_REGULAR = 5;
 const HEALTH_CHECK_SAMPLE_ARCHIVAL = 2;
 const REVERT_PATTERN = /revert|invalid opcode|invalid jump|stack underflow|stack overflow|bad instruction/i;
-const RATE_LIMIT_PATTERN = /\b429\b|rate limit|too many requests|throttl/i;
 // keyless public thirdweb endpoints only (the url ends at the host): `<id>.rpc.thirdweb.com/<clientId>` is somebody's own
 // keyed endpoint set through <CHAIN>_RPC and keeps the position it was given
 const DEPRIORITIZED_RPC_PATTERN = /rpc\.thirdweb\.com\/?$/i;
 
+// alchemy sends its rate limit as a JSON-RPC error with code 429
+function isRateLimitError(e: any): boolean {
+  return e?.response?.status === 429 || e?.code === 429 || RATE_LIMIT_PATTERN.test(String(e?.message ?? e))
+}
+
 function getCooldownMs(e: any): number {
-  const status = e?.response?.status
-  const isRateLimit = status === 429 || RATE_LIMIT_PATTERN.test(String(e?.message ?? e))
-  if (!isRateLimit) return RPC_FAILURE_COOLDOWN_MS
+  if (!isRateLimitError(e)) return RPC_FAILURE_COOLDOWN_MS
   const retryAfter = Number(e?.response?.headers?.['retry-after'])
   if (Number.isFinite(retryAfter) && retryAfter > 0) {
     return Math.min(RPC_MAX_COOLDOWN_MS, Math.max(RPC_FAILURE_COOLDOWN_MS, Math.ceil(retryAfter * 1000)))
@@ -339,6 +342,9 @@ export class LlamaProvider extends FallbackProvider {
     rpcRequestCounter[this.chainName]++
     await this._isReady
     let verifiedRunners = [...this.rpcs]
+    const explicitOrder = getEnvValue('RPC_NO_PLAYING_AROUND') === 'true'
+    const spreadLoad = (list: ProviderWithURL[]) => explicitOrder ? list : shuffleInPlace(list)
+    const isCooling = (r: ProviderWithURL) => !explicitOrder && (this.rpcCooldownUntil[r.url] ?? 0) > Date.now()
     let reserveTail: ProviderWithURL[] = []
     let archivalTail: ProviderWithURL[] = []
     if (method === 'getLogs') {
@@ -355,12 +361,14 @@ export class LlamaProvider extends FallbackProvider {
       const regular: ProviderWithURL[] = []
       const reserveArchival: ProviderWithURL[] = []
       addUnique(this.archivalRPCs, archival)
-      addUnique(this.rpcs, regular)
       addUnique(this.reserveArchivalRPCs, reserveArchival)
+      addUnique(this.rpcs, regular)
       addUnique(this.reserveRpcs, reserveTail)
-      const primary = archival.shift() ?? regular.shift() ?? reserveArchival.shift()
+      // the first slot ignores cooldowns, so an unchecked RPC only gets it while it is not failing
+      const readyReserve = reserveArchival.findIndex(r => !isCooling(r))
+      const primary = archival.shift() ?? reserveArchival.splice(readyReserve, readyReserve === -1 ? 0 : 1)[0] ?? regular.shift() ?? reserveArchival.shift()
       verifiedRunners = primary ? [primary, ...regular] : []
-      archivalTail = shuffleInPlace(archival).concat(shuffleInPlace(reserveArchival))
+      archivalTail = spreadLoad(archival).concat(spreadLoad(reserveArchival))
     } else if (this.reserveRpcs.length) {
       // Never mix unchecked reserve RPCs into normal healthy shuffling; keep them strictly as last-resort failover.
       const seen = new Set(verifiedRunners.map(r => r.url))
@@ -380,19 +388,17 @@ export class LlamaProvider extends FallbackProvider {
     let errors = []
     const isArchivalRequest = ['call', 'getBalance'].includes(method) && params[1] !== 'latest'
     const isLlamaRPC = primaryRunner.url.includes('llama')
-    const explicitOrder = getEnvValue('RPC_NO_PLAYING_AROUND') === 'true'
     let noPlayingAround = explicitOrder || isLlamaRPC || method === 'getLogs' || isArchivalRequest
 
-    const tail = archivalTail.concat(shuffleInPlace(verifiedRunners.slice(1)))
+    const tail = archivalTail.concat(spreadLoad(verifiedRunners.slice(1)))
     let healthyTailCount = tail.length
     let runners: ProviderWithURL[]
     if (!explicitOrder && tail.length > 0) {
-      const now = Date.now()
       const healthy: ProviderWithURL[] = []
       const deprioritized: ProviderWithURL[] = []
       const cooling: ProviderWithURL[] = []
       for (const r of tail) {
-        if ((this.rpcCooldownUntil[r.url] ?? 0) > now) cooling.push(r)
+        if (isCooling(r)) cooling.push(r)
         else if (DEPRIORITIZED_RPC_PATTERN.test(r.url)) deprioritized.push(r)
         else healthy.push(r)
       }
@@ -403,7 +409,7 @@ export class LlamaProvider extends FallbackProvider {
     }
     // Append unchecked reserves strictly after verified RPCs (and never counted in healthyTailCount).
     if (reserveTail.length) {
-      runners = runners.concat(explicitOrder ? reserveTail : shuffleInPlace(reserveTail))
+      runners = runners.concat(spreadLoad(reserveTail))
     }
 
     const primaryDeprioritized = !explicitOrder && DEPRIORITIZED_RPC_PATTERN.test(primaryRunner.url)
@@ -458,13 +464,12 @@ export class LlamaProvider extends FallbackProvider {
         const jsonRpcError = !!e && !(e instanceof Error)
         errors.push({ host: runner.url, error: (e?.message ?? e), jsonRpcError, ...getErrorDetail(e, jsonRpcError) })
         // Require two independent RPCs to confirm an EVM revert before failing fast: a single lagging/broken node can revert on valid state
-        if (method === 'call' && jsonRpcError && REVERT_PATTERN.test(String(e?.message ?? e))) {
+        const isRevert = jsonRpcError && REVERT_PATTERN.test(String(e?.message ?? e))
+        if (method === 'call' && isRevert) {
           if (++revertCount >= 2) break
         }
         // a contract can revert with "rate limit exceeded" too, that says nothing about the rpc
-        const message = String(e?.message ?? e)
-        const jsonRpcRateLimit = jsonRpcError && RATE_LIMIT_PATTERN.test(message) && !REVERT_PATTERN.test(message)
-        if (!jsonRpcError || jsonRpcRateLimit) {
+        if (!jsonRpcError || (isRateLimitError(e) && !isRevert)) {
           this.rpcCooldownUntil[runner.url] = Date.now() + getCooldownMs(e)
         }
       }
