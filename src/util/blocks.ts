@@ -2,6 +2,7 @@ import { getProvider, Chain } from "../general";
 import { fetchJson, formError, getProviderUrl, } from "./common";
 import { debugLog } from "./debugLog";
 import { isCosmosChain, getCosmosProvider } from "./cosmos";
+import { getBlock as getAlgorandBlock, getLatestBlock as getLatestAlgorandBlock } from "../chains/algorand";
 import { getTempLocalCache, ONE_WEEK } from "./cache";
 import pLimit from 'p-limit';
 import { getParallelGetBlocksLimit, ENV_CONSTANTS, shouldSkipBlockValidation, getBlockServiceUrl } from "./env";
@@ -104,14 +105,9 @@ interface TimestampBlock {
 
 const algorandBlockProvider = {
   getBlock: async (height: number | "latest"): Promise<TimestampBlock> => {
-    if (height !== 'latest')
-      return fetchJson(`https://algoindexer.algoexplorerapi.io/v2/blocks/${height}`)
-        .then((block: any) => ({
-          number: block.round,
-          timestamp: block.timestamp
-        }))
-    return fetchJson('https://algoindexer.algoexplorerapi.io/health')
-      .then((block: any) => algorandBlockProvider.getBlock(block.round))
+    if (height === 'latest') return getLatestAlgorandBlock()
+    const { round, timestamp } = await getAlgorandBlock({ round: height })
+    return { number: round, timestamp }
   }
 };
 
