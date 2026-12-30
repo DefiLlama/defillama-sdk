@@ -1,6 +1,6 @@
 import axios from 'axios'
 import { JsonRpcProvider } from 'ethers'
-import { LlamaProvider } from './LlamaProvider'
+import { LlamaProvider, providers } from './LlamaProvider'
 import { getLogs } from './logs'
 import { isRpcPoolFailure } from '../abi/rpcCall'
 import { setProvider } from '../general'
@@ -14,6 +14,7 @@ describe('LlamaProvider getLogs runner selection', () => {
 
   afterEach(() => {
     jest.restoreAllMocks()
+    delete providers.ethereum
   })
 
   afterAll(() => {
@@ -306,15 +307,18 @@ describe('LlamaProvider getLogs runner selection', () => {
       expect(isRpcPoolFailure(error)).toBe(poolFailure)
     })
 
-    test('a batch of log targets is not repeated per target when every RPC answers with code 429', async () => {
-      const post = jest.spyOn(axios, 'post').mockImplementation(jsonRpc(429, 'Your app has exceeded its capacity') as any)
+    test.each([
+      { name: 'code 429', code: 429, message: 'Your app has exceeded its capacity' },
+      { name: 'a used up quota', code: -32005, message: 'Your quota exceeds the limit' },
+    ])('a batch of log targets is not split when every RPC answers with $name', async ({ code, message }) => {
+      const post = jest.spyOn(axios, 'post').mockImplementation(jsonRpc(code, message) as any)
       setProvider('ethereum', newProvider() as any)
       const targets = [1, 2, 3].map(i => `0x${String(i).repeat(40)}`)
       await expect(getLogs({
         chain: 'ethereum', targets, topics: [`0x${'a'.repeat(64)}`], fromBlock: 500, toBlock: 600, skipIndexer: true, skipCache: true, entireLog: true,
-      })).rejects.toThrow('exceeded its capacity')
+      })).rejects.toThrow(message)
       const addresses = post.mock.calls.map(([, body]: any) => body).filter(body => body.method === 'eth_getLogs').map(body => body.params[0].address)
-      expect(addresses.length).toBeGreaterThan(0)
+      expect(addresses).toHaveLength(2)
       expect(addresses.every(Array.isArray)).toBe(true)
     })
   })

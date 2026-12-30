@@ -46,6 +46,8 @@ const notAboutRange = [
   /rate[- ]?limit/i,
   /requests? per (?:second|minute|sec|min)\b/i,
   /too many requests/i,
+  // a plain "request limit" is left out: "block range exceeds request limit of 1000 blocks" is about the range
+  /throttl|quota|compute units|(?:daily|monthly) (?:request )?limit/i,
   /personal token/i,
   /forbidden/i,
   /authenticate/i,
