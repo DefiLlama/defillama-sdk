@@ -279,4 +279,20 @@ describe('multi-target RPC batching', () => {
       ])
     }
   })
+
+  test('does not batch address[] when keys is non-empty (output omits address)', async () => {
+    cached.mockResolvedValue({})
+    rpcLogs.mockImplementation(async ({ target }: any) => {
+      expect(typeof target).toBe('string')
+      return { output: [mkLog(target, target === T1 ? 510 : 520)] }
+    })
+
+    const out = await getLogs({
+      chain: 'cronos', targets: [T1, T2], topic, keys: ['topics'],
+      fromBlock: 500, toBlock: 600, skipIndexer: true, skipCache: true,
+    })
+
+    expect(rpcLogs).toHaveBeenCalledTimes(2)
+    expect(out).toHaveLength(2)
+  })
 })

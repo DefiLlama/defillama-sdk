@@ -471,6 +471,7 @@ const blockServiceUnsupportedTtl = 1000 * 60 * 60 // remember chains block-servi
 let blockServiceFailures = 0
 let blockServicePausedUntil = 0
 const blockServiceUnsupportedChains: { [chain: string]: number } = {}
+const inflightServiceLookups: { [key: string]: Promise<Block | undefined> | undefined } = {}
 
 // ask the block-service when BLOCK_SERVICE_URL is set, any failure falls back to the local search
 async function lookupBlockFromService(timestamp: number, extraParams?: LookupBlockOptionalParams): Promise<Block | undefined> {
@@ -483,33 +484,39 @@ async function lookupBlockFromService(timestamp: number, extraParams?: LookupBlo
   const queryTs = route === ''
     ? Math.floor(timestamp / blockServiceBucketSeconds) * blockServiceBucketSeconds
     : timestamp
-  try {
-    const { block, timestamp: blockTimestamp } = await fetchJson(`${serviceUrl}/block/${chain}/${queryTs}${route}`, { timeout: blockServiceTimeout })
-    if (!Number.isInteger(block) || !Number.isInteger(blockTimestamp)) throw new Error('bad response')
-    // same guard as the local search: a wildly off answer is worse than no answer
-    if (blockTimestamp > timestamp || timestamp - blockTimestamp > 3600) throw new Error(`block ${block} (${blockTimestamp}) is too far from ${timestamp}`)
-    blockServiceFailures = 0
-    addBlockToCache(chain, { number: block, timestamp: blockTimestamp })
-    return { block, number: block, timestamp: blockTimestamp }
-  } catch (e: any) {
-    // fetchJson throws a formError: the http status is on the error, the response body is part of its message
-    const status = e?.status
-    // The service answers 404 "Unknown chain x" / "Unknown evm chain id x" for a chain it does not know and 400 for a
-    // request it cannot parse: both are about this lookup, not an outage, so they never count towards the pause that
-    // covers every chain. Any other 404 (a proxy in front of a service that is redeploying, a wrong BLOCK_SERVICE_URL)
-    // says nothing about the chain and is counted as a failure below.
-    const unknownChain = status === 404 && /unknown (evm )?chain/i.test(String(e?.message ?? ''))
-    if (unknownChain || status === 400) {
-      if (unknownChain) blockServiceUnsupportedChains[chain] = Date.now() + blockServiceUnsupportedTtl
-      debugLog(`block-service does not cover ${chain} ${timestamp} (HTTP ${status}), falling back to local search: ${e?.message}`)
-      return
-    }
-    if (++blockServiceFailures >= blockServiceMaxFailures) {
-      blockServicePausedUntil = Date.now() + blockServicePauseDuration
-      blockServiceFailures = 0
-    }
-    debugLog(`block-service lookup failed for ${chain} ${timestamp}, falling back to local search: ${e?.message ?? e}`)
+  const dedupeKey = `${serviceUrl}|${chain}|${queryTs}|${route}`
+  if (!inflightServiceLookups[dedupeKey]) {
+    inflightServiceLookups[dedupeKey] = (async () => {
+      try {
+        const { block, timestamp: blockTimestamp } = await fetchJson(`${serviceUrl}/block/${chain}/${queryTs}${route}`, { timeout: blockServiceTimeout })
+        if (!Number.isInteger(block) || !Number.isInteger(blockTimestamp)) throw new Error('bad response')
+        // Reject only future blocks relative to queryTs; block-service proves exact block/block+1 across >1h chain halts.
+        if (blockTimestamp > queryTs) throw new Error(`block ${block} (${blockTimestamp}) is after ${queryTs}`)
+        blockServiceFailures = 0
+        addBlockToCache(chain, { number: block, timestamp: blockTimestamp })
+        return { block, number: block, timestamp: blockTimestamp }
+      } catch (e: any) {
+        // fetchJson throws a formError: the http status is on the error, the response body is part of its message
+        const status = e?.status
+        // The service answers 404 "Unknown chain x" / "Unknown evm chain id x" for a chain it does not know and 400 for a
+        // request it cannot parse: both are about this lookup, not an outage, so they never count towards the pause that
+        // covers every chain. Any other 404 (a proxy in front of a service that is redeploying, a wrong BLOCK_SERVICE_URL)
+        // says nothing about the chain and is counted as a failure below.
+        const unknownChain = status === 404 && /unknown (evm )?chain/i.test(String(e?.message ?? ''))
+        if (unknownChain || status === 400) {
+          if (unknownChain) blockServiceUnsupportedChains[chain] = Date.now() + blockServiceUnsupportedTtl
+          debugLog(`block-service does not cover ${chain} ${timestamp} (HTTP ${status}), falling back to local search: ${e?.message}`)
+          return
+        }
+        if (++blockServiceFailures >= blockServiceMaxFailures) {
+          blockServicePausedUntil = Date.now() + blockServicePauseDuration
+          blockServiceFailures = 0
+        }
+        debugLog(`block-service lookup failed for ${chain} ${timestamp}, falling back to local search: ${e?.message ?? e}`)
+      }
+    })().finally(() => { delete inflightServiceLookups[dedupeKey] })
   }
+  return inflightServiceLookups[dedupeKey]
 }
 
 function getChainBlockTimeCache(chain: string) {
@@ -671,6 +678,22 @@ async function _lookupBlock(
     while (!isPreciseEnough() && calls < maxCalls) {
       floor = Math.max(floor, earliestAvailableBlock[chain] ?? 0)
       if (lowBlock && lowBlock.number < floor) lowBlock = undefined // pruned away, guesses below the floor would just repeat the horizon block
+      if (checkpointsActive && highBlock && highBlock.number <= floor) {
+        // Static checkpoint upper bound sits below the node's discovered pruning horizon: drop static bounds and anchor on live head.
+        checkpointsActive = false
+        lowBlock = undefined
+        highBlock = undefined
+        bestBlock = undefined
+        lastBracketWidth = Infinity
+        const dyn = getCachedBounds(false)
+        if (dyn.low && dyn.low.number >= floor) updateBounds(dyn.low, false)
+        if (dyn.high && dyn.high.number >= floor) updateBounds(dyn.high, false)
+        if (!highBlock) {
+          const immediate = await anchorOnHead()
+          if (immediate) return immediate
+        }
+        continue
+      }
       let guesses: number[]
 
       if (lowBlock) {
@@ -810,14 +833,22 @@ async function _lookupBlock(
   }
 }
 
+const inflightTimestamps: { [key: string]: Promise<number> | undefined } = {}
+
 export async function getTimestamp(height: number, chain: Chain) {
   const cached = blockTimeCache[chain]?.[height]
   if (cached) return cached.timestamp
-  const provider = getExtraProvider(chain);
-  if (!provider) throw new Error(`No RPC provider available for chain ${chain}`)
-  const block = await provider.getBlock(height)
-  if (block) addBlockToCache(chain, block)
-  return block!.timestamp
+  const key = `${chain}:${height}`
+  if (!inflightTimestamps[key]) {
+    inflightTimestamps[key] = (async () => {
+      const provider = getExtraProvider(chain);
+      if (!provider) throw new Error(`No RPC provider available for chain ${chain}`)
+      const block = await provider.getBlock(height)
+      if (block) addBlockToCache(chain, block)
+      return block!.timestamp
+    })().finally(() => { delete inflightTimestamps[key] })
+  }
+  return inflightTimestamps[key]!
 }
 
 export type Block = {

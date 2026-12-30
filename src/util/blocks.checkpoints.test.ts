@@ -144,6 +144,39 @@ describe('blocks optimizations', () => {
     await expect(blocks.getBlock('zilliqa' as any, Math.floor(Date.now() / 1000) - 700)).rejects.toThrow(/minutes behind/)
     expect(mockGetBlock).toHaveBeenCalledTimes(1)
   })
+
+  test('recovers cleanly when a pruned node horizon is above a static checkpoint', async () => {
+    const blocks = loadBlocks()
+    const headTs = Math.floor(Date.now() / 1000) - 10
+    const prunedFloor = 250_000 // above all MOCK_CHECKPOINTS for testchain (max 200_000)
+    mockGetBlock.mockImplementation(async (h: number | string) => {
+      if (h === 'latest') return { number: 300_000, timestamp: headTs }
+      const n = Number(h)
+      if (n < prunedFloor) throw new Error(`pruned history unavailable: requested ${n}, earliest available ${prunedFloor}`)
+      return { number: n, timestamp: headTs - (300_000 - n) * 2 }
+    })
+
+    // Timestamp falls inside MOCK_CHECKPOINTS (1_703_888_000), but the node is pruned above 250_000.
+    // Must cleanly report before-earliest-block at the pruned horizon rather than looping 30 calls.
+    await expect(
+      blocks.lookupBlock(1_703_888_000, { chain: 'testchain' as any, allowedTimeRange: 60 })
+    ).rejects.toThrow(/before the earliest available block 251000/)
+    expect(mockGetBlock.mock.calls.length).toBeLessThan(10)
+  })
+
+  test('dedupes concurrent getTimestamp calls for the same chain and height', async () => {
+    const blocks = loadBlocks()
+    let release!: (v: any) => void
+    mockGetBlock.mockImplementation(() => new Promise(resolve => { release = resolve }))
+
+    const p1 = blocks.getTimestamp(12345, 'testchain' as any)
+    const p2 = blocks.getTimestamp(12345, 'testchain' as any)
+    await new Promise(r => setTimeout(r, 10))
+    release({ number: 12345, timestamp: 1_750_000_000 })
+
+    expect(await Promise.all([p1, p2])).toEqual([1_750_000_000, 1_750_000_000])
+    expect(mockGetBlock).toHaveBeenCalledTimes(1)
+  })
 })
 
 export { }

@@ -89,4 +89,27 @@ describe('block-service errors', () => {
     for (let i = 0; i < 4; i++) await look('ethereum')
     expect(asked).toHaveLength(4)
   })
+
+  test('concurrent lookups in the same 60s bucket share one block-service request', async () => {
+    const bucket = Math.floor((headTs - 20_000) / 60) * 60
+    answer = (_chain, ts) => found(ts)
+    const [a, b, c] = await Promise.all([
+      blocks.lookupBlock(bucket + 5, { chain: 'ethereum' }),
+      blocks.lookupBlock(bucket + 25, { chain: 'ethereum' }),
+      blocks.lookupBlock(bucket + 55, { chain: 'ethereum' }),
+    ])
+    expect(asked).toEqual(['ethereum'])
+    expect(a.block).toBe(123)
+    expect(b.block).toBe(123)
+    expect(c.block).toBe(123)
+  })
+
+  test('accepts a valid block-service answer across a >1h chain halt without counting it as a failure', async () => {
+    const ts = headTs - 20_000
+    // Chain halted 2 hours before ts: block-service returns the exact last block before the halt
+    answer = () => [200, json({ block: 999, timestamp: ts - 7200 })]
+    const res = await blocks.lookupBlock(ts, { chain: 'taiko' })
+    expect(res.block).toBe(999)
+    expect(asked).toEqual(['taiko'])
+  })
 })

@@ -155,6 +155,7 @@ export class LlamaProvider extends FallbackProvider {
     const pendingUrls = new Set<string>(toCheck.map(p => p.url))
     const quorumTarget = Math.min(HEALTH_CHECK_FAST_QUORUM, toCheck.length)
     let readyResolved = false
+    let regularAnswered = 0
     let medianBlockValue: number | undefined
     let graceTimer: ReturnType<typeof setTimeout> | undefined
     let resolveEarly!: () => void
@@ -170,6 +171,8 @@ export class LlamaProvider extends FallbackProvider {
 
     const maybeTriggerGrace = () => {
       if (readyResolved || graceTimer || Object.keys(currentBlocks).length < quorumTarget || pendingUrls.size === 0) return
+      // Never exit early before at least one regular RPC has answered, or this.rpcs would be emptied and fall back to unchecked reserves.
+      if (regularOrder.size > 0 && regularAnswered === 0) return
       graceTimer = setTimeout(() => {
         graceTimer = undefined
         if (!readyResolved) resolveEarly()
@@ -226,6 +229,7 @@ export class LlamaProvider extends FallbackProvider {
         const block = await httpRPC.getBlockNumber(url, { retries, timeoutEnvKey: 'LLAMA_PROVIDER_RPC_HEALTH_CHECK_TIMEOUT', defaultTimeout: '8000' })
         pendingUrls.delete(url)
         currentBlocks[url] = block
+        if (regularOrder.has(url)) regularAnswered++
         if (readyResolved) {
           // Straggler finished after early quorum: only admit if in sync with the established median,
           // restoring its original slot so the primary RPC stays at index 0.
