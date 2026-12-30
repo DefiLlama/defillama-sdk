@@ -192,4 +192,91 @@ describe('cacheInCloud on an indexer-enabled chain', () => {
     expect(cached).not.toHaveBeenCalled()
     expect(saved).not.toHaveBeenCalled()
   })
+
+  test('rejects malformed EVM target addresses before calling indexer or RPC', async () => {
+    await expect(
+      getLogs({
+        chain: 'ethereum',
+        target: '0x2d5d7d31F671F86C 782533cc367F14109a082712',
+        topic,
+        fromBlock: 500,
+        toBlock: 600,
+      })
+    ).rejects.toThrow(/Invalid EVM target address/)
+    expect(indexerLogs).not.toHaveBeenCalled()
+    expect(rpcLogs).not.toHaveBeenCalled()
+  })
+
+  test('does not fall back to RPC when indexer rejects with formError-wrapped HTTP 400', async () => {
+    const { formError } = jest.requireActual('./common')
+    const axiosErr: any = new Error('Request failed with status code 400')
+    axiosErr.response = { status: 400, data: { error: 'bad request' } }
+    indexerLogs.mockRejectedValue(formError(axiosErr))
+
+    await expect(getLogs({ ...options, cacheInCloud: false, fromBlock: 500, toBlock: 600 })).rejects.toThrow(/400|bad request/)
+    expect(indexerLogs).toHaveBeenCalledTimes(1)
+    expect(rpcLogs).not.toHaveBeenCalled()
+  })
+})
+
+describe('multi-target RPC batching', () => {
+  const topic = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef'
+  const T1 = '0x0000000000000000000000000000000000000001'
+  const T2 = '0x0000000000000000000000000000000000000002'
+  const T3 = '0x0000000000000000000000000000000000000003'
+  const mkLog = (address: string, blockNumber: number) => ({
+    address, topics: [topic], data: '0x', blockNumber,
+    transactionHash: `0x${String(blockNumber).padStart(64, '0')}`, logIndex: 0, index: 0,
+  })
+
+  test('batches unindexed multi-target RPC calls into one address[] request and preserves target order', async () => {
+    cached.mockResolvedValue({})
+    rpcLogs.mockResolvedValue({ output: [mkLog(T3, 550), mkLog(T1, 510)] })
+
+    const grouped = await getLogs({
+      chain: 'cronos', targets: [T1, T2, T3], topic,
+      fromBlock: 500, toBlock: 600, flatten: false, skipIndexer: true, skipCache: true,
+    })
+
+    expect(rpcLogs).toHaveBeenCalledTimes(1)
+    expect(rpcLogs.mock.calls[0][0].target).toEqual([T1, T2, T3])
+    expect(grouped).toHaveLength(3)
+    expect((grouped[0] as any[]).map((l) => l.blockNumber)).toEqual([510])
+    expect(grouped[1]).toEqual([])
+    expect((grouped[2] as any[]).map((l) => l.blockNumber)).toEqual([550])
+  })
+
+  test('falls back to per-target RPC calls when a node rejects address[] or hits a result limit', async () => {
+    cached.mockResolvedValue({})
+    rpcLogs.mockImplementation(async ({ target }: any) => {
+      if (Array.isArray(target)) throw new Error('query returned more than 10000 results')
+      return { output: [mkLog(target, target === T1 ? 510 : 520)] }
+    })
+
+    const flat = await getLogs({
+      chain: 'cronos', targets: [T1, T2], topic,
+      fromBlock: 500, toBlock: 600, flatten: true, skipIndexer: true, skipCache: true,
+    })
+
+    expect(rpcLogs).toHaveBeenCalledTimes(3) // 1 rejected array call + 2 per-target fallbacks
+    expect((flat as any[]).map((l) => l.blockNumber)).toEqual([510, 520])
+  })
+
+  test('skipCacheRead with skipCache=false merges into existing target caches instead of overwriting them', async () => {
+    cached.mockResolvedValue({ version: 'v3', caches: [{ logs: [], metadata: { fromBlock: 100, toBlock: 400 } }] })
+    rpcLogs.mockResolvedValue({ output: [] })
+
+    await getLogs({
+      chain: 'cronos', targets: [T1, T2], topic,
+      fromBlock: 500, toBlock: 600, skipIndexer: true, skipCacheRead: true, skipCache: false,
+    })
+
+    expect(saved).toHaveBeenCalledTimes(2)
+    for (const call of saved.mock.calls) {
+      expect(call[1].caches.map((c: any) => c.metadata)).toEqual([
+        { fromBlock: 100, toBlock: 400 },
+        { fromBlock: 490, toBlock: 610 },
+      ])
+    }
+  })
 })

@@ -385,12 +385,15 @@ export async function lookupBlock(timestamp: number, extraParams?: LookupBlockOp
   return inflightLookups[key]!
 }
 
-const blockServiceRoundSeconds = 300 // the service's default route rounds timestamps down to this
+const blockServiceRoundSeconds = 300 // route selection threshold for default vs /precise
+const blockServiceBucketSeconds = 60 // matches block-service default ROUND_SECONDS ?? 60
 const blockServiceTimeout = 5_000
 const blockServiceMaxFailures = 3
 const blockServicePauseDuration = 1000 * 60 * 5 // after repeated failures, go straight to the local search for a while
+const blockServiceUnsupportedTtl = 1000 * 60 * 60 // remember chains block-service does not support (HTTP 400/404)
 let blockServiceFailures = 0
 let blockServicePausedUntil = 0
+const blockServiceUnsupportedChains: { [chain: string]: number } = {}
 
 // ask the block-service when BLOCK_SERVICE_URL is set, any failure falls back to the local search
 async function lookupBlockFromService(timestamp: number, extraParams?: LookupBlockOptionalParams): Promise<Block | undefined> {
@@ -398,21 +401,34 @@ async function lookupBlockFromService(timestamp: number, extraParams?: LookupBlo
   if (!serviceUrl || Date.now() < blockServicePausedUntil) return
   const { chain = "ethereum", allowedTimeRange = 5 * 60 } = extraParams ?? {}
   if (chain === 'waves') return
+  if ((blockServiceUnsupportedChains[chain] ?? 0) > Date.now()) return
   const route = allowedTimeRange >= blockServiceRoundSeconds ? '' : '/precise'
+  const queryTs = route === ''
+    ? Math.floor(timestamp / blockServiceBucketSeconds) * blockServiceBucketSeconds
+    : timestamp
   try {
-    const { block, timestamp: blockTimestamp } = await fetchJson(`${serviceUrl}/block/${chain}/${timestamp}${route}`, { timeout: blockServiceTimeout })
+    const { block, timestamp: blockTimestamp } = await fetchJson(`${serviceUrl}/block/${chain}/${queryTs}${route}`, { timeout: blockServiceTimeout })
     if (!Number.isInteger(block) || !Number.isInteger(blockTimestamp)) throw new Error('bad response')
     // same guard as the local search: a wildly off answer is worse than no answer
     if (blockTimestamp > timestamp || timestamp - blockTimestamp > 3600) throw new Error(`block ${block} (${blockTimestamp}) is too far from ${timestamp}`)
     blockServiceFailures = 0
     addBlockToCache(chain, { number: block, timestamp: blockTimestamp })
     return { block, number: block, timestamp: blockTimestamp }
-  } catch (e) {
+  } catch (e: any) {
+    const status = e?.response?.status ?? e?.status
+    // 400/404 means this chain (or timestamp) is unsupported by block-service — never trip the global outage pause for all chains.
+    if (status === 400 || status === 404) {
+      if (/unknown|unsupported|not found/i.test(String(e?.response?.data?.error ?? e?.message ?? '')) || status === 404) {
+        blockServiceUnsupportedChains[chain] = Date.now() + blockServiceUnsupportedTtl
+      }
+      debugLog(`block-service does not cover ${chain} ${timestamp} (HTTP ${status}), falling back to local search`)
+      return
+    }
     if (++blockServiceFailures >= blockServiceMaxFailures) {
       blockServicePausedUntil = Date.now() + blockServicePauseDuration
       blockServiceFailures = 0
     }
-    debugLog(`block-service lookup failed for ${chain} ${timestamp}, falling back to local search: ${(e as any)?.message ?? e}`)
+    debugLog(`block-service lookup failed for ${chain} ${timestamp}, falling back to local search: ${e?.message ?? e}`)
   }
 }
 

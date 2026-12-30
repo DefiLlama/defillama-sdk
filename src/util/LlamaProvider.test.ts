@@ -151,3 +151,85 @@ test('a request gets a hard deadline on top of the idle-socket timeout', async (
   expect(options.signal).toBeInstanceOf(AbortSignal)
   expect(options.signal.aborted).toBe(false)
 })
+
+test('deprioritizes public thirdweb RPCs behind healthy RPCs even on 2-RPC chains', async () => {
+  const prevNoPlay = process.env.RPC_NO_PLAYING_AROUND
+  process.env.RPC_NO_PLAYING_AROUND = ''
+  const THIRDWEB = 'https://82.rpc.thirdweb.com'
+  const HEALTHY = 'https://rpc.meter.example'
+  process.env.TESTTHIRDWEB_RPC = `${HEALTHY},${THIRDWEB}`
+  const p = getProvider('testthirdweb' as any) as any
+  jest.clearAllMocks()
+  post.mockImplementation(async (url: string) => {
+    if (url === HEALTHY) return { data: { jsonrpc: '2.0', id: 1, result: RESULT } }
+    throw new Error('429 rate limited')
+  })
+  const out = await p.call({ to: TARGET, data: '0x01' })
+  process.env.RPC_NO_PLAYING_AROUND = prevNoPlay
+  expect(out).toBe(RESULT)
+  expect(post).toHaveBeenCalledTimes(1)
+  expect(post.mock.calls[0][0]).toBe(HEALTHY)
+})
+
+test('startup health check samples at most 5 regular RPCs and keeps the rest in reserve', async () => {
+  process.env.SKIP_RPC_CHECK = ''
+  const urls = Array.from({ length: 10 }, (_, i) => `https://sample-rpc-${i}.example`)
+  process.env.TESTHEALTHSAMPLE_RPC = urls.join(',')
+  jest.clearAllMocks()
+  post.mockImplementation(async () => ({ data: { jsonrpc: '2.0', id: 1, result: '0x100' } }))
+  const p = getProvider('testhealthsample' as any) as any
+  await p._isReady
+  process.env.SKIP_RPC_CHECK = 'true'
+  expect(post).toHaveBeenCalledTimes(5)
+  expect(p.rpcs).toHaveLength(5)
+  expect(p.reserveRpcs).toHaveLength(5)
+})
+
+test('dedupes identical concurrent in-flight eth_call requests', async () => {
+  let resolveCall!: (v: any) => void
+  post.mockImplementation(() => new Promise(resolve => { resolveCall = resolve }))
+  const p = provider()
+  const p1 = p.call({ to: TARGET, data: '0xdeadbeef' })
+  const p2 = p.call({ to: TARGET, data: '0xdeadbeef' })
+  // Let _isReady settle and the first call reach axios.post
+  await new Promise(r => setTimeout(r, 10))
+  resolveCall({ data: { jsonrpc: '2.0', id: 1, result: RESULT } })
+  const [r1, r2] = await Promise.all([p1, p2])
+  expect(r1).toBe(RESULT)
+  expect(r2).toBe(RESULT)
+  expect(post).toHaveBeenCalledTimes(1)
+})
+
+test('does not throw when deduping a call or getBalance with a bigint blockTag', async () => {
+  const p = provider()
+  post.mockResolvedValue({ data: { jsonrpc: '2.0', id: 1, result: RESULT } })
+  const out = await p.call({ to: TARGET, data: '0x1234', blockTag: BigInt(19_000_000) as any })
+  expect(out).toBe(RESULT)
+})
+
+test('unchecked reserve RPCs are not shuffled ahead of verified RPCs for normal calls', async () => {
+  process.env.SKIP_RPC_CHECK = ''
+  const prevNoPlay = process.env.RPC_NO_PLAYING_AROUND
+  process.env.RPC_NO_PLAYING_AROUND = ''
+  const urls = Array.from({ length: 10 }, (_, i) => `https://verified-vs-reserve-${i}.example`)
+  process.env.TESTRESERVEORDER_RPC = urls.join(',')
+  jest.clearAllMocks()
+  post.mockImplementation(async () => ({ data: { jsonrpc: '2.0', id: 1, result: '0x100' } }))
+  const p = getProvider('testreserveorder' as any) as any
+  await p._isReady
+  process.env.SKIP_RPC_CHECK = 'true'
+
+  const reserveSet = new Set(p.reserveRpcs.map((r: any) => r.url))
+  expect(reserveSet.size).toBe(5)
+
+  jest.clearAllMocks()
+  post.mockImplementation(async () => ({ data: { jsonrpc: '2.0', id: 1, result: RESULT } }))
+  for (let i = 0; i < 20; i++) {
+    await p.call({ to: TARGET, data: `0x00${i.toString(16).padStart(2, '0')}` })
+  }
+  process.env.RPC_NO_PLAYING_AROUND = prevNoPlay
+  // None of the 20 normal calls should have hit an unchecked reserve RPC when verified RPCs succeed.
+  for (const [calledUrl] of post.mock.calls) {
+    expect(reserveSet.has(calledUrl)).toBe(false)
+  }
+})

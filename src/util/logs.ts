@@ -13,10 +13,44 @@ import runInPromisePool from "./promisePool";
 import { ENV_CONSTANTS } from "./env";
 import { getHash, tronToEvmAddress } from "./common";
 import { enrichEthersArgsWithNamedProperties, padTopic32 } from "./logs.decode.shared";
+import { isRangeTooWideError } from "./logs.range";
 
 const currentVersion = "v3";
 
 const BLOCK_BUFFER = 10;
+const EVM_ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
+const RPC_MULTI_TARGET_CHUNK = 25;
+const MULTI_TARGET_FALLBACK_RE = /invalid|array|address|param|unmarshal|expected string|decode|400|bad request|not supported|limit|exceed|too many|large|result|timeout|413|502|503|504/i;
+
+function shouldFallbackMultiTargetToSingle(e: any): boolean {
+  if (isRangeTooWideError(e)) return true;
+  const parts: string[] = [];
+  if (e?.message) parts.push(String(e.message));
+  if (e?._underlyingError) parts.push(String(e._underlyingError));
+  if (Array.isArray(e?.errors)) {
+    for (const entry of e.errors) {
+      if (entry?.error) parts.push(String(entry.error));
+      if (entry?.data) parts.push(typeof entry.data === "string" ? entry.data : JSON.stringify(entry.data));
+    }
+  }
+  return MULTI_TARGET_FALLBACK_RE.test(parts.join(" "));
+}
+
+function assertValidLogTarget(address: any, chain: string) {
+  if (chain === "tron") return;
+  if (typeof address !== "string" || !EVM_ADDRESS_RE.test(address)) {
+    throw new Error(`Invalid EVM target address for getLogs on ${chain}: ${JSON.stringify(address)}`);
+  }
+}
+
+// Deterministic client-side request errors (bad address/topic/params) will fail on RPCs too;
+// skip RPC fallback so a broken adapter does not amplify into thousands of RPC getLogs retries.
+function isDeterministicIndexerClientError(e: any): boolean {
+  const status = e?.response?.status ?? e?.status;
+  if (status === 400 || status === 422) return true;
+  const msg = String(e?.message ?? e?._underlyingError ?? "");
+  return /invalid evm target address|invalid address|invalid topic/i.test(msg);
+}
 
 // widen the fetched range forward by BLOCK_BUFFER, without asking for blocks the chain does not
 // have yet and without ever returning less than the caller asked for
@@ -108,8 +142,8 @@ export async function getLogs(
       return response;
     } catch (e) {
       debugLog("Error in indexer getLogs", (e as Error).message);
-      // If caller insisted on indexer only, propagate the error
-      if (onlyIndexer) throw e;
+      // If caller insisted on indexer only, or the query itself is malformed (400/422), propagate immediately
+      if (onlyIndexer || isDeterministicIndexerClientError(e)) throw e;
       // Otherwise continue with RPC fallback
     }
   }
@@ -121,6 +155,153 @@ export async function getLogs(
   if (targets?.length) {
     const baseOpts = { ...options, fromBlock, toBlock, skipIndexer: !indexerFillsCache, flatten: true };
     delete baseOpts.targets;
+
+    // On pure RPC paths (non-indexed / skipIndexer, non-cloud-cache, non-Tron, no explicit maxBlockRange),
+    // batch targets into address arrays (EIP-1474 eth_getLogs address: string[]) to cut RPC scans by up to 25x.
+    if (!indexerFillsCache && !cacheInCloud && !maxBlockRange && chain !== "tron" && targets.length > 1) {
+      const ordered: any[][] = new Array(targets.length);
+      const uniqueLowerToIndices = new Map<string, number[]>();
+      const uniqueTargets: Address[] = [];
+      for (let i = 0; i < targets.length; i++) {
+        const lower = targets[i].toLowerCase();
+        const existing = uniqueLowerToIndices.get(lower);
+        if (existing) {
+          existing.push(i);
+        } else {
+          uniqueLowerToIndices.set(lower, [i]);
+          uniqueTargets.push(targets[i]);
+        }
+      }
+
+      const fallbackTargets: Address[] = [];
+      const batchTargets: Address[] = [];
+
+      if (skipCache) {
+        batchTargets.push(...uniqueTargets);
+      } else if (skipCacheRead) {
+        // skipCacheRead with skipCache=false must merge into existing per-target cache files,
+        // never overwrite them with only the new range.
+        fallbackTargets.push(...uniqueTargets);
+      } else {
+        // Serve full local cache hits directly, route partial caches through single-target gap-fill,
+        // and batch all completely uncached targets into multi-address eth_getLogs requests.
+        await runInPromisePool({
+          items: uniqueTargets,
+          concurrency: 20,
+          processor: async (address: Address) => {
+            const cacheKey = getCacheKeyForTarget(chain, address, topics, keys);
+            const raw = await readCache(cacheKey, { skipR2Cache: true, skipCompression: true });
+            const existingCaches: logCache[] = raw?.caches?.length && raw.version === currentVersion ? raw.caches : [];
+            if (!existingCaches.length) {
+              batchTargets.push(address);
+              return;
+            }
+            const covering = existingCaches.find(
+              (c) => c.metadata.fromBlock <= fromBlock! && c.metadata.toBlock >= toBlock!
+            );
+            if (covering) {
+              const filtered: any[] = [];
+              for (let j = 0; j < covering.logs.length; j++) {
+                const item = covering.logs[j];
+                if (item.blockNumber >= fromBlock! && item.blockNumber <= toBlock!) {
+                  filtered.push(transformLog(item));
+                }
+              }
+              if (processor && filtered.length) await processor(filtered);
+              for (const idx of uniqueLowerToIndices.get(address.toLowerCase()) ?? []) ordered[idx] = filtered;
+            } else {
+              fallbackTargets.push(address);
+            }
+          },
+        });
+      }
+
+      if (batchTargets.length === 1) {
+        fallbackTargets.push(batchTargets[0]);
+        batchTargets.length = 0;
+      }
+
+      if (batchTargets.length > 1) {
+        const chunks: Address[][] = [];
+        for (let i = 0; i < batchTargets.length; i += RPC_MULTI_TARGET_CHUNK) {
+          chunks.push(batchTargets.slice(i, i + RPC_MULTI_TARGET_CHUNK));
+        }
+        const buffer = getCacheBuffer(toBlock! - fromBlock! + 1, maxBlockRange);
+        const fetchFrom = Math.max(fromBlock! - buffer, 0);
+        let head: number | undefined;
+        try { head = await getBlockNumber(chain); } catch (e) { }
+        const fetchTo = getBufferedToBlock(toBlock!, head, buffer);
+
+        await runInPromisePool({
+          items: chunks,
+          concurrency: 5,
+          processor: async (chunk: Address[]) => {
+            let chunkLogs: EventLog[];
+            try {
+              const res = await getLogsV1({
+                chain,
+                target: chunk,
+                topic: topic as string,
+                keys,
+                topics,
+                fromBlock: fetchFrom,
+                toBlock: fetchTo,
+              });
+              chunkLogs = res.output;
+            } catch (e) {
+              if (shouldFallbackMultiTargetToSingle(e)) {
+                fallbackTargets.push(...chunk);
+                return;
+              }
+              throw e;
+            }
+
+            const byAddr = new Map<string, EventLog[]>();
+            for (const addr of chunk) byAddr.set(addr.toLowerCase(), []);
+            for (let i = 0; i < chunkLogs.length; i++) {
+              const item = chunkLogs[i];
+              const bucket = byAddr.get(String((item as any).address ?? "").toLowerCase());
+              if (bucket) bucket.push(item);
+            }
+
+            for (const addr of chunk) {
+              const lower = addr.toLowerCase();
+              const rawLogs = byAddr.get(lower) ?? [];
+              if (!skipCache) {
+                const cacheKey = getCacheKeyForTarget(chain, addr, topics, keys);
+                await writeCache(
+                  cacheKey,
+                  { caches: [{ logs: rawLogs, metadata: { fromBlock: fetchFrom, toBlock: fetchTo } }], version: currentVersion },
+                  { skipR2CacheWrite: true, skipCompression: true }
+                );
+              }
+              const filtered: any[] = [];
+              for (let j = 0; j < rawLogs.length; j++) {
+                const item = rawLogs[j];
+                if (item.blockNumber >= fromBlock! && item.blockNumber <= toBlock!) {
+                  filtered.push(transformLog(item));
+                }
+              }
+              if (processor && filtered.length) await processor(filtered);
+              for (const idx of uniqueLowerToIndices.get(lower) ?? []) ordered[idx] = filtered;
+            }
+          },
+        });
+      }
+
+      if (fallbackTargets.length) {
+        await runInPromisePool({
+          items: fallbackTargets,
+          concurrency: 5,
+          processor: async (address: Address) => {
+            const logs = await getLogs({ ...baseOpts, target: address });
+            for (const idx of uniqueLowerToIndices.get(address.toLowerCase()) ?? []) ordered[idx] = logs;
+          },
+        });
+      }
+
+      return flatten ? ordered.flat() : ordered;
+    }
 
     const jobs = targets.map((address, idx) => ({ idx, address }));
 
@@ -315,7 +496,7 @@ export async function getLogs(
         });
       } catch (e) {
         debugLog("Error in indexer getLogs", (e as Error).message);
-        if (onlyIndexer) throw e;
+        if (onlyIndexer || isDeterministicIndexerClientError(e)) throw e;
       }
     }
     if (maxBlockRange && (toBlock - fromBlock + 1) > maxBlockRange) {
@@ -371,20 +552,23 @@ export async function getLogs(
   }
 
   function getFile() {
-    let extraKey = topics?.join("-").toLowerCase();
-    if (!extraKey) throw new Error("extraKey is required");
-    if (keys.length) extraKey += "-" + keys.join("-").toLowerCase();
-    let file = `${target?.toLowerCase() ?? null}-${extraKey}`
-
-    const normalKeyLength = '0x27e5cb712334e101b3c232eb0be198baaa595f5f-0xe8137aa901976cc8eaf1cef5dec491873faadc99d9720ccaec95673294a9d7c5-uncompressed'.length
-
-    // sometimes, there is a lot of topics and we hit the file name length limit
-    if (file.length > normalKeyLength) 
-      file = getHash(file)
-
-
-    return `event-logs/${chain}/${file}`;
+    return getCacheKeyForTarget(chain, target, topics, keys);
   }
+}
+
+function getCacheKeyForTarget(chain: string, target: Address | undefined, topics: GetLogsTopics | undefined, keys: string[]) {
+  let extraKey = topics?.join("-").toLowerCase();
+  if (!extraKey) throw new Error("extraKey is required");
+  if (keys.length) extraKey += "-" + keys.join("-").toLowerCase();
+  let file = `${target?.toLowerCase() ?? null}-${extraKey}`;
+
+  const normalKeyLength = '0x27e5cb712334e101b3c232eb0be198baaa595f5f-0xe8137aa901976cc8eaf1cef5dec491873faadc99d9720ccaec95673294a9d7c5-uncompressed'.length;
+
+  // sometimes, there is a lot of topics and we hit the file name length limit
+  if (file.length > normalKeyLength)
+    file = getHash(file);
+
+  return `event-logs/${chain}/${file}`;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -569,6 +753,13 @@ export async function getLogParams(
     throw new Error(
       'target|targets is required or set the flag "noTarget" to true'
     );
+
+  if (!noTarget) {
+    if (target !== undefined) assertValidLogTarget(target, chain);
+    if (targets.length) {
+      for (let i = 0; i < targets.length; i++) assertValidLogTarget(targets[i], chain);
+    }
+  }
 
   let iface: Interface | undefined;
   let event: EventFragment | null = null;

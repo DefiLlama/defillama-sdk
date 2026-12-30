@@ -20,7 +20,8 @@ type McapsApiData = {
 
 const coinsApiKey = getEnvValue("COINS_API_KEY")
 const proApiKey = getEnvValue("INTERNAL_API_KEY")
-const bodySize = 100;
+const bodySize = 150;
+const UNPRICED = Symbol("UNPRICED");
 
 function getBodies(readKeys: string[], timestamp: number | "now") {
   const chunks = sliceIntoChunks(readKeys, bodySize);
@@ -126,7 +127,8 @@ async function getPricesData(
   for (const PK of readKeys) {
     const pkNormalized = PK.toLowerCase();
     const pkData = priceCache[pkNormalized];
-    if (pkData) {
+    if (pkData === UNPRICED) continue;
+    if (pkData !== undefined) {
       aggregatedRes[PK] = { ...pkData, PK };
       continue;
     }
@@ -163,10 +165,13 @@ async function getPricesData(
       body.coins.forEach((PK: string) => {
         const pkNormalized = PK.toLowerCase()
         const coinData = priceCache[pkNormalized]
-        if (coinData) {
+        if (coinData !== undefined && coinData !== UNPRICED) {
           for (const orig of originalsByNorm.get(pkNormalized) ?? [PK]) {
             aggregatedRes[orig] = { ...coinData, PK: orig }
           }
+        } else if (coinData === undefined) {
+          // Cache confirmed unpriced keys (only after a successful response) until cache TTL clears
+          priceCache[pkNormalized] = UNPRICED;
         }
       })
     },
@@ -191,7 +196,7 @@ async function getPricesData(
     await Promise.all(toWait);
     for (const pkNormalized of waitedNorms) {
       const coinData = priceCache[pkNormalized];
-      if (coinData) {
+      if (coinData !== undefined && coinData !== UNPRICED) {
         for (const orig of originalsByNorm.get(pkNormalized) ?? []) {
           aggregatedRes[orig] = { ...coinData, PK: orig };
         }

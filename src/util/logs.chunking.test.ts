@@ -89,6 +89,34 @@ test('a range needing more sub-queries than the budget fails instead of crawling
   await expect(call(provider, 1_000_000, 1_100_000)).rejects.toThrow()
 })
 
+test('parallel chunking preserves ascending block order even when a later chunk resolves first or a mid-window chunk narrows', async () => {
+  let inFlight = 0
+  let maxInFlight = 0
+  const provider: any = {
+    getLogs: async ({ fromBlock, toBlock }: any) => {
+      if (toBlock - fromBlock + 1 > 1000) throw new Error('eth_getLogs is limited to 1000 blocks range')
+      // simulate higher log density in [1_002_000, 1_002_999] requiring a narrower span mid-window
+      if (fromBlock <= 1_002_500 && toBlock >= 1_002_500 && toBlock - fromBlock + 1 > 500) {
+        throw new Error('Log response size exceeded. Maximum allowed number of requested blocks is 500')
+      }
+      inFlight++
+      maxInFlight = Math.max(maxInFlight, inFlight)
+      // delay earlier blocks slightly longer to ensure out-of-order completion still yields ordered output
+      const delay = fromBlock < 1_002_000 ? 15 : 2
+      await new Promise((r) => setTimeout(r, delay))
+      inFlight--
+      return [{ blockNumber: fromBlock, transactionHash: '0x' + fromBlock.toString(16), index: 0, topics: ['0x'], data: '0x' }]
+    },
+  }
+  const { output } = await call(provider, 1_000_000, 1_004_999)
+  expect(maxInFlight).toBeGreaterThan(1)
+  const blocks = output.map((l: any) => l.blockNumber)
+  expect(blocks).toEqual([...blocks].sort((a, b) => a - b))
+  expect(blocks[0]).toBe(1_000_000)
+  expect(blocks).toContain(1_002_000)
+  expect(blocks).toContain(1_002_500)
+})
+
 describe('range hints', () => {
   test.each([
     ['Block range too large: maximum allowed is 50 blocks on your current plan', 50],

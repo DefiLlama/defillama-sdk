@@ -469,6 +469,21 @@ describe('multiCall goes through the cache', () => {
     expect(createClient).not.toHaveBeenCalled()
   })
 
+  test('RPC_CALL_CACHE_IN_MEMORY=true caches immutable getters in memory without redis', async () => {
+    delete process.env[ENV_KEY]
+    process.env.RPC_CALL_CACHE_IN_MEMORY = 'true'
+    try {
+      const first = await multiCall({ abi: 'erc20:symbol', calls: calls.slice(0, 2) })
+      const second = await multiCall({ abi: 'erc20:symbol', calls: calls.slice(0, 2), block: 999 })
+      expect(outputs(first)).toEqual(['AAA', 'BBB'])
+      expect(outputs(second)).toEqual(['AAA', 'BBB'])
+      expect(makeMultiCall).toHaveBeenCalledTimes(1)
+      expect(createClient).not.toHaveBeenCalled()
+    } finally {
+      delete process.env.RPC_CALL_CACHE_IN_MEMORY
+    }
+  })
+
   test('redis down: results still come from the rpc', async () => {
     redisState.failCommands = true
     const res = await multiCall({ abi: 'erc20:symbol', calls: calls.slice(0, 2) })

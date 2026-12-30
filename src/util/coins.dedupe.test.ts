@@ -37,3 +37,16 @@ test("concurrent getPrices waiters rethrow when the shared fetch fails instead o
   const recovered = await getPrices(["ethereum:0x0000000000000000000000000000000000000001"], 1700000000);
   expect(recovered["ethereum:0x0000000000000000000000000000000000000001"].price).toBe(42);
 });
+
+test("negative-caches confirmed unpriced tokens so repeated calls skip re-fetching them", async () => {
+  const unpriced = "ethereum:0x00000000000000000000000000000000000000ff";
+  post.mockResolvedValueOnce({ data: { coins: {} } });
+
+  const r1 = await getPrices([unpriced], 1700000123);
+  expect(r1).toEqual({});
+  expect(post).toHaveBeenCalledTimes(1);
+
+  const r2 = await getPrices([unpriced], 1700000123);
+  expect(r2).toEqual({});
+  expect(post).toHaveBeenCalledTimes(1);
+});

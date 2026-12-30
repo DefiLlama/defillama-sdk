@@ -78,7 +78,7 @@ describe("partial-sync logs against the v4 HTTP contract", () => {
     rpc = jest.fn(async (args: any) => {
       if (rpcFailure) throw new Error("RPC unavailable");
       return { output: logs.filter(l => l.blockNumber >= args.fromBlock && l.blockNumber <= args.toBlock &&
-        (!args.target || l.address === args.target)).map(l => {
+        (!args.target || (Array.isArray(args.target) ? args.target.includes(l.address) : l.address === args.target))).map(l => {
           const row = { ...l };
           // Match ethers Log objects: identity fields are readonly, args can be added.
           for (const key of ["address", "blockNumber", "index", "transactionHash"])
