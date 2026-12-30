@@ -427,8 +427,10 @@ function getChainBlockTimeCache(chain: string) {
 const maxCachedBlocksPerChain = 5_000
 // lookups answered from the cache add no block, so a saved file over the limit has to be cut down here
 for (const chain in blockTimeCache) {
-  const blocks = Object.entries(blockTimeCache[chain])
-  if (blocks.length > maxCachedBlocksPerChain) blockTimeCache[chain] = Object.fromEntries(blocks.slice(-maxCachedBlocksPerChain))
+  const cache = blockTimeCache[chain]
+  const keys = Object.keys(cache)
+  if (keys.length > maxCachedBlocksPerChain)
+    blockTimeCache[chain] = Object.fromEntries(keys.slice(-maxCachedBlocksPerChain).map(key => [key, cache[+key]]))
 }
 
 // object keys are sorted by block number, this keeps the order in which blocks were added
