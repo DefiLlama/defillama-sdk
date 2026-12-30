@@ -115,6 +115,14 @@ async function _getLogs(params: GetLogsOptions, limiter: <T>(fn: () => Promise<T
     return partLogs as EventLog[];
   };
 
+  const narrowSpanOrThrow = (from: number, to: number, e: any): number => {
+    if (ENV_CONSTANTS.GET_LOGS_DEBUG)
+      debugLog(`Error fetching logs for chain ${params.chain} blocks: ${from}-${to} blockSpan: ${blockSpan}. ${formError(e, { chain: params.chain, target: params.target, provider })}`)
+    const nextSpan = narrowBlockSpan(to - from + 1, e);
+    if (nextSpan === undefined || nextSpan < minBlockSpan) throw e; // unformatted: callers read its per-rpc errors
+    return nextSpan;
+  };
+
   // Fetch an exact [rangeFrom, rangeTo] sequentially, narrowing blockSpan on range-too-wide errors.
   const fetchRangeSequential = async (rangeFrom: number, rangeTo: number): Promise<EventLog[]> => {
     const out: EventLog[] = [];
@@ -126,16 +134,7 @@ async function _getLogs(params: GetLogsOptions, limiter: <T>(fn: () => Promise<T
         for (let i = 0; i < partLogs.length; i++) out.push(partLogs[i]);
         cur = end + 1;
       } catch (e) {
-        if (ENV_CONSTANTS.GET_LOGS_DEBUG)
-          debugLog(`Error fetching logs for chain ${params.chain} blockSpan: ${blockSpan}. ${formError(e, { chain: params.chain, target: params.target, provider })}`)
-
-        const nextSpan = narrowBlockSpan(end - cur + 1, e);
-        if (nextSpan === undefined || nextSpan < minBlockSpan) {
-          const logParams = { ...filter, fromBlock: cur, toBlock: end };
-          const error = formError(e, { chain: params.chain, target: params.target, provider })
-          error.message = `[chain: ${params.chain}] ${(error as any)?.message} params: ${JSON.stringify(logParams)}`
-          throw e;
-        }
+        const nextSpan = narrowSpanOrThrow(cur, end, e);
         blockSpan = nextSpan;
       }
     }
@@ -151,16 +150,7 @@ async function _getLogs(params: GetLogsOptions, limiter: <T>(fn: () => Promise<T
       currentBlock = nextBlock + 1;
       break;
     } catch (e) {
-      if (ENV_CONSTANTS.GET_LOGS_DEBUG)
-        debugLog(`Error fetching logs for chain ${params.chain} blockSpan: ${blockSpan}. ${formError(e, { chain: params.chain, target: params.target, provider })}`)
-
-      const nextSpan = narrowBlockSpan(nextBlock - currentBlock + 1, e);
-      if (nextSpan === undefined || nextSpan < minBlockSpan) {
-        const logParams = { ...filter, fromBlock: currentBlock, toBlock: nextBlock };
-        const error = formError(e, { chain: params.chain, target: params.target, provider })
-        error.message = `[chain: ${params.chain}] ${(error as any)?.message} params: ${JSON.stringify(logParams)}`
-        throw e;
-      }
+      const nextSpan = narrowSpanOrThrow(currentBlock, nextBlock, e);
       blockSpan = nextSpan;
     }
   }
@@ -187,16 +177,7 @@ async function _getLogs(params: GetLogsOptions, limiter: <T>(fn: () => Promise<T
         for (let j = 0; j < res.value.length; j++) logs.push(res.value[j]);
       } else {
         const e = res.reason;
-        if (ENV_CONSTANTS.GET_LOGS_DEBUG)
-          debugLog(`Error fetching logs for chain ${params.chain} blockSpan: ${blockSpan}. ${formError(e, { chain: params.chain, target: params.target, provider })}`)
-
-        const nextSpan = narrowBlockSpan(to - from + 1, e);
-        if (nextSpan === undefined || nextSpan < minBlockSpan) {
-          const logParams = { ...filter, fromBlock: from, toBlock: to };
-          const error = formError(e, { chain: params.chain, target: params.target, provider })
-          error.message = `[chain: ${params.chain}] ${(error as any)?.message} params: ${JSON.stringify(logParams)}`
-          throw e;
-        }
+        const nextSpan = narrowSpanOrThrow(from, to, e);
         blockSpan = Math.min(blockSpan, nextSpan);
         const recovered = await fetchRangeSequential(from, to);
         for (let j = 0; j < recovered.length; j++) logs.push(recovered[j]);

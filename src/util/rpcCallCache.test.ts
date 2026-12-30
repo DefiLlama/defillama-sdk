@@ -252,6 +252,20 @@ describe('read and write', () => {
     await expect(readRpcCallCache('ethereum', rule, [{ target: tokenA }], recent)).resolves.toEqual([{ output: tokenB }])
   })
 
+  test('redis failing during a read counts misses only for values the memory cache could have had', async () => {
+    process.env.RPC_CALL_CACHE_IN_MEMORY = 'true'
+    redisState.failCommands = true
+    try {
+      const before = rpcCallCacheStats.misses
+      await expect(readRpcCallCache('ethereum', owner, [{ target: tokenA }], recent)).resolves.toEqual([undefined])
+      expect(rpcCallCacheStats.misses).toBe(before)
+      await readRpcCallCache('ethereum', rule, [{ target: tokenA }], recent)
+      expect(rpcCallCacheStats.misses).toBe(before + 1)
+    } finally {
+      delete process.env.RPC_CALL_CACHE_IN_MEMORY
+    }
+  })
+
   test('a failed connection is a cache miss and is not retried on every call', async () => {
     redisState.failConnect = true
     await expect(readRpcCallCache('ethereum', rule, [{ target: tokenA }], recent)).resolves.toEqual([undefined])
@@ -479,6 +493,22 @@ describe('multiCall goes through the cache', () => {
       expect(outputs(second)).toEqual(['AAA', 'BBB'])
       expect(makeMultiCall).toHaveBeenCalledTimes(1)
       expect(createClient).not.toHaveBeenCalled()
+    } finally {
+      delete process.env.RPC_CALL_CACHE_IN_MEMORY
+    }
+  })
+
+  test('without redis, values that can change skip the cache and count no misses', async () => {
+    delete process.env[ENV_KEY]
+    process.env.RPC_CALL_CACHE_IN_MEMORY = 'true'
+    process.env[ADDRESS_KEY] = 'true'
+    try {
+      const missesBefore = rpcCallCacheStats.misses
+      await multiCall({ abi: 'address:owner', calls: calls.slice(0, 2) })
+      expect(makeMultiCall).toHaveBeenCalledTimes(1)
+      expect(rpcCallCacheStats.misses).toBe(missesBefore)
+      await multiCall({ abi: 'erc20:symbol', calls: calls.slice(0, 2) })
+      expect(rpcCallCacheStats.misses).toBe(missesBefore + 2)
     } finally {
       delete process.env.RPC_CALL_CACHE_IN_MEMORY
     }

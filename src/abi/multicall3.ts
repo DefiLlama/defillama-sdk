@@ -2,7 +2,7 @@ import { ethers } from "ethers";
 import { Chain, getProvider } from "../general";
 import convertResults from "./convertResults";
 import makeMultiCallV2 from './multicall'
-import { isContractRevert } from "./rpcCall";
+import { isContractRevert, isRpcPoolFailure } from "./rpcCall";
 import { isMulticallV3Supported, getMulticallAddress } from "./multicall3Config";
 import { formError, tronToEvmAddress } from "../util/common";
 import { getDefaultChunkSize } from "../util/env";
@@ -71,15 +71,17 @@ function flushCoalesceBucket(providerBuckets: Map<string, CoalesceBucket>, bucke
     }
   }
 
-  executeTryAggregate(provider, multicallAddress, mergedCalls, chain, resolvedBlock).then(
+  const executeMerged = () => executeTryAggregate(provider, multicallAddress, mergedCalls, chain, resolvedBlock)
+  executeMerged().catch((e: any) => {
+    if (e?.isPoolFailure) return executeMerged() // one shared retry instead of one per caller
+    throw e
+  }).then(
     (returnValues) => {
-      // split first, resolve after: an answer that cannot be split per caller (wrong number of results, broken payload)
+      // split first, resolve after: an answer that cannot be split per caller (broken payload)
       // sends every caller to its own request instead of leaving some of them pending forever or handing a caller
       // the results of another one
       const slices: any[][] = []
       try {
-        if (returnValues.length !== mergedCalls.length)
-          throw new Error(`merged multicall returned ${returnValues.length} results for ${mergedCalls.length} calls`)
         let offset = 0
         for (const entry of entries) {
           const end = offset + entry.encodedCalls.length
@@ -91,7 +93,10 @@ function flushCoalesceBucket(providerBuckets: Map<string, CoalesceBucket>, bucke
       }
       for (let i = 0; i < entries.length; i++) entries[i].resolve(slices[i])
     },
-    retryEachSolo
+    (e: any) => {
+      if (!e?.isPoolFailure) return retryEachSolo()
+      for (const entry of entries) entry.reject(e)
+    }
   )
 }
 
@@ -172,6 +177,7 @@ async function executeTryAggregate(
     const raw = await provider.call({ to: multicallAddress, data: tryAggregateData, blockTag: resolvedBlock })
     errorParams.result = raw
     const decoded = TRY_AGGREGATE_INTERFACE.decodeFunctionResult(TRY_AGGREGATE_FN, raw)
+    if (decoded[0].length !== encodedCalls.length) throw new Error(`multicall returned ${decoded[0].length} results for ${encodedCalls.length} calls`)
     return decoded[0]
   } catch (e: any) {
     errorParams.isCallError = true
@@ -181,6 +187,7 @@ async function executeTryAggregate(
       // a lagging/buggy RPC returning `0x` or corrupt bytes must still be retried once.
       error.isContractFailure = !!e?.isContractFailure || isContractRevert(e)
       error.isRpcFailure = rpcCalled && !error.isContractFailure
+      error.isPoolFailure = isRpcPoolFailure(e)
     }
     throw error
   }

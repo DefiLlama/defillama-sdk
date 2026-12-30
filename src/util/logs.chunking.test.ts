@@ -146,6 +146,7 @@ describe('range hints', () => {
   })
 
   test.each([
+    'block range exceeds request limit of 1000 blocks',
     'E_LOGS_RANGE_EXCEEDED', // rpc.matchain.io
     'Block range is too large', // node.mainnet.etherlink.com
     'getLogs request exceeded max allowed range', // erpc: rpc.tac.build, infra.originstake.com/pharos
@@ -220,6 +221,12 @@ describe('range hints', () => {
     'request timed out',
     'exceeded max concurrent connections',
     'exceeded max quota for this key',
+    'Your quota exceeds the limit',
+    'Compute units per second exceeded max limit',
+    'Your plan is limited to 100000 compute units per day',
+    'request exceeds the limit: throttled',
+    'usage exceeds the maximum daily request limit',
+    'usage exceeds the maximum monthly limit',
   ])('not a range complaint: %s', (msg) => {
     expect(isRangeTooWideError(new Error(msg))).toBe(false)
   })

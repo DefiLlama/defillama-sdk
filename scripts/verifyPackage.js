@@ -10,7 +10,7 @@ const fs = require('fs')
 const path = require('path')
 
 const ROOT_DIR = path.join(__dirname, '..')
-const REQUIRED_FILES = ['build/index.js', 'build/index.d.ts', 'build/providers.json']
+const REQUIRED_FILES = ['build/index.js', 'build/index.d.ts', 'build/providers.json', 'build/util/blockCheckpoints.json']
 const MIN_FILE_COUNT = +(process.env.SDK_PUBLISH_MIN_FILES || 50)
 const MIN_UNPACKED_BYTES = +(process.env.SDK_PUBLISH_MIN_BYTES || 300_000)
 // src/providers.json in git only has ~160 chains (59 with rpcs); `npm run update-providers` expands it to ~1800.

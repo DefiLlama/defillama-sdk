@@ -342,8 +342,8 @@ async function makeMultiCallBatch(abi: any, calls: any[], chain: Chain, block: n
 
   try {
     return await makeMultiCall(abi, calls, chain, block, { coalesce: allowCoalesce })
-  } catch (e) {
-    if (calls.length <= 1 || !isMulticallV3Supported(chain, block)) throw e
+  } catch (e: any) {
+    if (calls.length <= 1 || e?.isPoolFailure || !isMulticallV3Supported(chain, block)) throw e
     debugLog(`[chain: ${chain}] multicall batch of ${calls.length} failed, retrying it in smaller batches`)
     // Disable coalescing on split retries so halves are never merged back together.
     const first = await makeMultiCall(abi, calls.slice(0, 1), chain, block, { coalesce: false })

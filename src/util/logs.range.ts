@@ -43,9 +43,11 @@ const notAboutRange = [
   /unauthor/i,
   /(?:invalid|missing|wrong|bad|no) api ?key/i,
   /api ?key (?:is )?(?:invalid|missing|required|not valid|not found)/i,
-  /rate ?limit/i,
+  /rate[- ]?limit/i,
   /requests? per (?:second|minute|sec|min)\b/i,
   /too many requests/i,
+  // a plain "request limit" is left out: "block range exceeds request limit of 1000 blocks" is about the range
+  /throttl|quota|compute units|(?:daily|monthly) (?:request )?limit/i,
   /personal token/i,
   /forbidden/i,
   /authenticate/i,
@@ -55,14 +57,18 @@ const notAboutRange = [
   /archive (?:requests?|node|mode|data|state) (?:require|not|unavail)/i,
 ]
 
-function getErrorEntries(e: any): any[] {
+export function getErrorEntries(e: any): any[] {
   if (e?.llamaRPCError && Array.isArray(e.errors) && e.errors.length) return e.errors
   return [e]
 }
 
+export function isNotAboutRange(text: string): boolean {
+  return notAboutRange.some((p) => p.test(text))
+}
+
 function isEntryExplicitRangeTooWide(entry: any): boolean {
   const text = getErrorText(entry)
-  if (text && notAboutRange.some((p) => p.test(text))) return false
+  if (isNotAboutRange(text)) return false
   if (getStructuredSpan(entry) !== undefined) return true
   if (!text) return false
   return explicitRangeComplaint.some((p) => p.test(text))
@@ -70,7 +76,7 @@ function isEntryExplicitRangeTooWide(entry: any): boolean {
 
 function isEntryRangeTooWide(entry: any): boolean {
   const text = getErrorText(entry)
-  if (text && notAboutRange.some((p) => p.test(text))) return false
+  if (isNotAboutRange(text)) return false
   if (getStructuredSpan(entry) !== undefined) return true
   if (!text) return false
   return explicitRangeComplaint.some((p) => p.test(text)) || transportRangeComplaint.some((p) => p.test(text))

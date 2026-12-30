@@ -1,6 +1,7 @@
 import { ethers } from 'ethers'
 import { setProvider } from '../general'
 import makeMultiCall from './multicall3'
+import { multiCall } from './index'
 
 const TRY_AGGREGATE_IFACE = new ethers.Interface([
   'function tryAggregate(bool requireSuccess, tuple(address target, bytes callData)[] calls) payable returns (tuple(bool success, bytes returnData)[] returnData)',
@@ -145,6 +146,59 @@ describe('multicall3 micro-batch coalescer', () => {
       makeMultiCall('function decimals() view returns (uint8)', [{ contract: TOKEN_B, params: [] }], 'ethereum', 'latest', { coalesce: false }),
     ])
 
+    expect(providerCall).toHaveBeenCalledTimes(2)
+  })
+
+  const DECIMALS = 'function decimals() view returns (uint8)'
+  const threeCallers = () => Promise.allSettled([1, 2, 3].map(() =>
+    multiCall({ abi: DECIMALS, calls: [{ target: TOKEN_A }, { target: TOKEN_B }], chain: 'ethereum', skipCache: true } as any)))
+
+  test.each([
+    ['over its limit', [{ error: 'slow down', rateLimited: true }, { error: 'rate limit exceeded', rateLimited: true }]],
+    ['refusing the key', [{ error: 'Request failed with status code 401' }, { error: 'invalid api key' }]],
+  ])('retries once for all callers when every RPC is %s', async (_name, errors) => {
+    const providerCall = jest.fn(async () => {
+      throw { llamaRPCError: true, method: 'call', errors }
+    })
+    setProvider('ethereum', { call: providerCall } as any)
+
+    expect((await threeCallers()).map(r => r.status)).toEqual(['rejected', 'rejected', 'rejected'])
+    expect(providerCall).toHaveBeenCalledTimes(2)
+  })
+
+  test('recovers for all callers when the shared retry works', async () => {
+    let attempt = 0
+    const providerCall = jest.fn(async ({ data }: { data: string }) => {
+      if (++attempt === 1) throw new Error('No RPCs available for ethereum')
+      const [, calls] = TRY_AGGREGATE_IFACE.decodeFunctionData('tryAggregate', data)
+      return TRY_AGGREGATE_IFACE.encodeFunctionResult('tryAggregate', [calls.map(() => [true, UINT8_IFACE.encodeFunctionResult('decimals', [6])])])
+    })
+    setProvider('ethereum', { call: providerCall } as any)
+
+    expect((await threeCallers()).map(r => r.status)).toEqual(['fulfilled', 'fulfilled', 'fulfilled'])
+    expect(providerCall).toHaveBeenCalledTimes(2)
+  })
+
+  test('still splits the batch when only some RPCs are rate limited', async () => {
+    const providerCall = jest.fn(async ({ data }: { data: string }) => {
+      const [, calls] = TRY_AGGREGATE_IFACE.decodeFunctionData('tryAggregate', data)
+      if (calls.length > 2) throw { llamaRPCError: true, method: 'call', errors: [{ host: 'a', error: '429 too many requests', rateLimited: true }, { host: 'b', error: 'timeout of 30000ms exceeded' }] }
+      return TRY_AGGREGATE_IFACE.encodeFunctionResult('tryAggregate', [calls.map(() => [true, UINT8_IFACE.encodeFunctionResult('decimals', [6])])])
+    })
+    setProvider('ethereum', { call: providerCall } as any)
+
+    expect((await threeCallers()).map(r => r.status)).toEqual(['fulfilled', 'fulfilled', 'fulfilled'])
+  })
+
+  test('retries when an RPC answers with fewer results than calls', async () => {
+    let attempt = 0
+    const providerCall = jest.fn(async () => TRY_AGGREGATE_IFACE.encodeFunctionResult('tryAggregate', [
+      Array.from({ length: ++attempt === 1 ? 1 : 2 }, () => [true, UINT8_IFACE.encodeFunctionResult('decimals', [18])]),
+    ]))
+    setProvider('ethereum', { call: providerCall } as any)
+
+    const res = await makeMultiCall(DECIMALS, [{ contract: TOKEN_A, params: [] }, { contract: TOKEN_B, params: [] }], 'ethereum', 'latest', { coalesce: false })
+    expect(res.map((r: any) => r.output)).toEqual(['18', '18'])
     expect(providerCall).toHaveBeenCalledTimes(2)
   })
 })

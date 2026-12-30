@@ -207,7 +207,7 @@ export function isRpcCallCacheAddressEnabled(): boolean {
 // false if nothing is read or written for this rule and kind of call
 export function isRpcCallCacheRuleActive(rule: RpcCallCacheRule, options: RpcCallCacheOptions): boolean {
   if (rule.blockIndependent) return true
-  return options.isRecent && isRpcCallCacheAddressEnabled()
+  return options.isRecent && isRpcCallCacheAddressEnabled() && !!getRedisUrl() // the in-memory cache has no ttl, it only holds immutable values
 }
 
 function onRedisError(error: any) {
@@ -325,6 +325,7 @@ export async function readRpcCallCache(chain: string, rule: RpcCallCacheRule, ca
 
   if (missKeys.length) {
     const redis = await getClient()
+    if (!redis && !useL1) return entries
     if (redis) {
       try {
         const emptyEnabled = isRpcCallCacheEmptyEnabled()
@@ -356,6 +357,7 @@ export async function readRpcCallCache(chain: string, rule: RpcCallCacheRule, ca
       } catch (error) {
         onRedisError(error)
         for (const idx of missIndices) entries[idx] = undefined
+        if (!useL1) return entries
       }
     }
   }
