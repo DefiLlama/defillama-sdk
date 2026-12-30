@@ -55,14 +55,18 @@ const notAboutRange = [
   /archive (?:requests?|node|mode|data|state) (?:require|not|unavail)/i,
 ]
 
-function getErrorEntries(e: any): any[] {
+export function getErrorEntries(e: any): any[] {
   if (e?.llamaRPCError && Array.isArray(e.errors) && e.errors.length) return e.errors
   return [e]
 }
 
+export function isNotAboutRange(text: string): boolean {
+  return notAboutRange.some((p) => p.test(text))
+}
+
 function isEntryExplicitRangeTooWide(entry: any): boolean {
   const text = getErrorText(entry)
-  if (text && notAboutRange.some((p) => p.test(text))) return false
+  if (isNotAboutRange(text)) return false
   if (getStructuredSpan(entry) !== undefined) return true
   if (!text) return false
   return explicitRangeComplaint.some((p) => p.test(text))
@@ -70,7 +74,7 @@ function isEntryExplicitRangeTooWide(entry: any): boolean {
 
 function isEntryRangeTooWide(entry: any): boolean {
   const text = getErrorText(entry)
-  if (text && notAboutRange.some((p) => p.test(text))) return false
+  if (isNotAboutRange(text)) return false
   if (getStructuredSpan(entry) !== undefined) return true
   if (!text) return false
   return explicitRangeComplaint.some((p) => p.test(text)) || transportRangeComplaint.some((p) => p.test(text))

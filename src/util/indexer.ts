@@ -149,7 +149,6 @@ function getTransactionCursor(transaction: any): CursorPaginationParams | undefi
 
 type TopicQuery = { topic0?: string; topic1?: string; topic2?: string; topic3?: string };
 const TOPIC_QUERY_CONCURRENCY = 5;
-const ADDRESS_CHUNK_CONCURRENCY = 5;
 
 const normalizeTopic = (topic: string) => padTopic32(topic.toLowerCase());
 
@@ -802,7 +801,7 @@ export async function getLogs(options: IndexerGetLogsOptions): Promise<any[]> {
   } else {
     // Fetch multi-chunk address lists in bounded parallel windows (capped tighter when fanning out topic queries)
     // and cancel sibling pagination immediately if any chunk in the window rejects.
-    const chunkConcurrency = topicQueries.length > 1 ? Math.min(2, ADDRESS_CHUNK_CONCURRENCY) : Math.min(3, ADDRESS_CHUNK_CONCURRENCY);
+    const chunkConcurrency = topicQueries.length > 1 ? 2 : 3;
     for (let i = 0; i < addressChunks.length; i += chunkConcurrency) {
       const windowChunks = addressChunks.slice(i, i + chunkConcurrency);
       let aborted = false;

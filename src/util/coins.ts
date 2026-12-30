@@ -159,7 +159,7 @@ async function getPricesData(
 
       Object.entries(data).forEach(([PK, value]) => {
         const pkNormalized = PK.toLowerCase()
-        priceCache[pkNormalized] = value
+        priceCache[pkNormalized] = value ?? UNPRICED
       })
 
       body.coins.forEach((PK: string) => {

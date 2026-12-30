@@ -13,27 +13,24 @@ import runInPromisePool from "./promisePool";
 import { ENV_CONSTANTS } from "./env";
 import { getHash, tronToEvmAddress } from "./common";
 import { enrichEthersArgsWithNamedProperties, padTopic32 } from "./logs.decode.shared";
-import { isRangeTooWideError } from "./logs.range";
+import { getErrorEntries, getErrorText, isNotAboutRange, isRangeTooWideError } from "./logs.range";
 
 const currentVersion = "v3";
 
 const BLOCK_BUFFER = 10;
 const EVM_ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
 const RPC_MULTI_TARGET_CHUNK = 25;
-const MULTI_TARGET_FALLBACK_RE = /invalid|array|address|param|unmarshal|expected string|decode|400|bad request|not supported|limit|exceed|too many|large|result|timeout|413|502|503|504/i;
+const MULTI_TARGET_FALLBACK_RE = /invalid|array|address|param|unmarshal|expected string|decode|\b400\b|bad request|not supported|limit|exceed|too many|large|result|timeout/i;
+const RPC_QUOTA_RE = /quota|compute units|(?:daily|monthly|request) (?:request )?limit/i;
 
+// one rpc rejecting the address list or the size of the answer is enough, but when every rpc is down, rate limited or
+// refusing the key, asking again for each target only multiplies the failing requests
 function shouldFallbackMultiTargetToSingle(e: any): boolean {
   if (isRangeTooWideError(e)) return true;
-  const parts: string[] = [];
-  if (e?.message) parts.push(String(e.message));
-  if (e?._underlyingError) parts.push(String(e._underlyingError));
-  if (Array.isArray(e?.errors)) {
-    for (const entry of e.errors) {
-      if (entry?.error) parts.push(String(entry.error));
-      if (entry?.data) parts.push(typeof entry.data === "string" ? entry.data : JSON.stringify(entry.data));
-    }
-  }
-  return MULTI_TARGET_FALLBACK_RE.test(parts.join(" "));
+  return getErrorEntries(e).some((entry) => {
+    const text = getErrorText(entry);
+    return !isNotAboutRange(text) && !RPC_QUOTA_RE.test(text) && MULTI_TARGET_FALLBACK_RE.test(text);
+  });
 }
 
 function assertValidLogTarget(address: any, chain: string) {
@@ -158,7 +155,7 @@ export async function getLogs(
 
     // On pure RPC paths (non-indexed / skipIndexer, non-cloud-cache, non-Tron, no explicit maxBlockRange),
     // batch targets into address arrays (EIP-1474 eth_getLogs address: string[]) to cut RPC scans by up to 25x.
-    if (!indexerFillsCache && !cacheInCloud && !maxBlockRange && chain !== "tron" && targets.length > 1) {
+    if (!indexerFillsCache && !cacheInCloud && !maxBlockRange && chain !== "tron" && targets.length > 1 && fromBlock <= toBlock) {
       const ordered: any[][] = new Array(targets.length);
       const uniqueLowerToIndices = new Map<string, number[]>();
       const uniqueTargets: Address[] = [];
@@ -271,7 +268,7 @@ export async function getLogs(
                 const cacheKey = getCacheKeyForTarget(chain, addr, topics, keys);
                 await writeCache(
                   cacheKey,
-                  { caches: [{ logs: rawLogs, metadata: { fromBlock: fetchFrom, toBlock: fetchTo } }], version: currentVersion },
+                  { caches: limitCacheSize([{ logs: rawLogs, metadata: { fromBlock: fetchFrom, toBlock: fetchTo } }], `target=${addr} topic=${topic}`), version: currentVersion },
                   { skipR2CacheWrite: true, skipCompression: true }
                 );
               }
@@ -466,18 +463,7 @@ export async function getLogs(
     caches = merged;
 
     if (!skipCache) {
-      let storeCaches = caches;
-      let randomLogLength = 0
-      const totalLogCount = caches.reduce((acc, c) => {
-        if (c.logs.length) randomLogLength = JSON.stringify(c.logs[0]).length
-        return acc + c.logs.length
-      }, 0);
-      const fileSizeInMB = (totalLogCount * randomLogLength) / (1024 * 1024)
-      if (fileSizeInMB > 300) { // if cache size is larger than ~300MB, trim it down
-        const maxLogs = maxLogsForStorage(randomLogLength)
-        console.log(`getLogs: large cache size detected ${totalLogCount} logs size: ${fileSizeInMB}MB, retaining only the latest ${maxLogs} logs to limit memory usage target=${target} topic=${topic} fromBlock=${fromBlock} toBlock=${toBlock}`);
-        storeCaches = trimCachesForStorage(storeCaches, maxLogs)
-      }
+      const storeCaches = limitCacheSize(caches, `target=${target} topic=${topic} fromBlock=${fromBlock} toBlock=${toBlock}`)
 
       // we are skipping compression by default, so reads & writes are faster
       await writeCache(getFile(), { caches: storeCaches, version: currentVersion }, { skipR2CacheWrite: !cacheInCloud, skipCompression: !cacheInCloud })
@@ -579,6 +565,19 @@ function getCacheKeyForTarget(chain: string, target: Address | undefined, topics
 export function maxLogsForStorage(bytesPerLog: number, cap = 200_000, budgetMB = 300): number {
   if (!bytesPerLog || bytesPerLog < 1) return cap
   return Math.max(1, Math.min(cap, Math.floor((budgetMB * 1024 * 1024) / bytesPerLog)))
+}
+
+function limitCacheSize(caches: logCache[], label: string): logCache[] {
+  let randomLogLength = 0
+  const totalLogCount = caches.reduce((acc, c) => {
+    if (c.logs.length) randomLogLength = JSON.stringify(c.logs[0]).length
+    return acc + c.logs.length
+  }, 0);
+  const fileSizeInMB = (totalLogCount * randomLogLength) / (1024 * 1024)
+  if (fileSizeInMB <= 300) return caches
+  const maxLogs = maxLogsForStorage(randomLogLength)
+  console.log(`getLogs: large cache size detected ${totalLogCount} logs size: ${fileSizeInMB}MB, retaining only the latest ${maxLogs} logs to limit memory usage ${label}`);
+  return trimCachesForStorage(caches, maxLogs)
 }
 
 // keeps the newest range and at most maxLogs of its logs, narrowing the metadata to match what is kept
@@ -755,7 +754,7 @@ export async function getLogParams(
     );
 
   if (!noTarget) {
-    if (target !== undefined) assertValidLogTarget(target, chain);
+    if (target) assertValidLogTarget(target, chain);
     if (targets.length) {
       for (let i = 0; i < targets.length; i++) assertValidLogTarget(targets[i], chain);
     }

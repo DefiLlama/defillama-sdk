@@ -223,4 +223,23 @@ describe('LlamaProvider getLogs runner selection', () => {
     expect((post.mock.calls[0][1] as any).params[0]).toMatchObject({ fromBlock: '0x3e8', toBlock: '0x7d0' })
     expect((post.mock.calls[1][1] as any).params[0]).toMatchObject({ fromBlock: '0x3e8', toBlock: '0x7d0' })
   })
+
+  test('tries every archival RPC before the regular ones, the verified ones first', async () => {
+    const entry = (url: string) => ({ url, provider: new JsonRpcProvider(url) })
+    const list = (name: string, count: number) => Array.from({ length: count }, (_, i) => entry(`https://${name}${i}.example`))
+    const provider = new LlamaProvider({
+      providers: list('regular', 5), archivalRPCs: list('archive', 2), chainId: 1, chainName: 'ethereum',
+    }, { cacheTimeout: 5_000, quorum: 1, eventQuorum: 1 })
+    provider.reserveArchivalRPCs = list('reserve', 2)
+    const post = jest.spyOn(axios, 'post').mockRejectedValue(new Error('missing trie node'))
+    const filter = { fromBlock: 1, toBlock: 2, address: '0x0000000000000000000000000000000000000000', topics: [] }
+
+    await expect(provider.getLogs(filter)).rejects.toMatchObject({ llamaRPCError: true })
+
+    const called = post.mock.calls.map(([url]) => url.slice('https://'.length, -'.example'.length))
+    expect(called.slice(0, 2)).toEqual(['archive0', 'archive1'])
+    expect(called.slice(2, 4).sort()).toEqual(['reserve0', 'reserve1'])
+    expect(called.slice(4).every(name => name.startsWith('regular'))).toBe(true)
+    expect(called).toHaveLength(7)
+  })
 })

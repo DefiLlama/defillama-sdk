@@ -19,6 +19,12 @@ beforeAll(() => {
   process.env.TESTBADRPC_RPC = `${BAD},${GOOD}`
 })
 
+// some tests change these, put them back even when one fails
+afterEach(() => {
+  process.env.SKIP_RPC_CHECK = 'true'
+  process.env.RPC_NO_PLAYING_AROUND = 'true'
+})
+
 beforeEach(() => {
   jest.clearAllMocks()
   post.mockImplementation(async (url: string) => {
@@ -153,7 +159,6 @@ test('a request gets a hard deadline on top of the idle-socket timeout', async (
 })
 
 test('deprioritizes public thirdweb RPCs behind healthy RPCs even on 2-RPC chains', async () => {
-  const prevNoPlay = process.env.RPC_NO_PLAYING_AROUND
   process.env.RPC_NO_PLAYING_AROUND = ''
   const THIRDWEB = 'https://82.rpc.thirdweb.com'
   const HEALTHY = 'https://rpc.meter.example'
@@ -165,7 +170,6 @@ test('deprioritizes public thirdweb RPCs behind healthy RPCs even on 2-RPC chain
     throw new Error('429 rate limited')
   })
   const out = await p.call({ to: TARGET, data: '0x01' })
-  process.env.RPC_NO_PLAYING_AROUND = prevNoPlay
   expect(out).toBe(RESULT)
   expect(post).toHaveBeenCalledTimes(1)
   expect(post.mock.calls[0][0]).toBe(HEALTHY)
@@ -209,7 +213,6 @@ test('does not throw when deduping a call or getBalance with a bigint blockTag',
 
 test('unchecked reserve RPCs are not shuffled ahead of verified RPCs for normal calls', async () => {
   process.env.SKIP_RPC_CHECK = ''
-  const prevNoPlay = process.env.RPC_NO_PLAYING_AROUND
   process.env.RPC_NO_PLAYING_AROUND = ''
   const urls = Array.from({ length: 10 }, (_, i) => `https://verified-vs-reserve-${i}.example`)
   process.env.TESTRESERVEORDER_RPC = urls.join(',')
@@ -227,9 +230,56 @@ test('unchecked reserve RPCs are not shuffled ahead of verified RPCs for normal 
   for (let i = 0; i < 20; i++) {
     await p.call({ to: TARGET, data: `0x00${i.toString(16).padStart(2, '0')}` })
   }
-  process.env.RPC_NO_PLAYING_AROUND = prevNoPlay
   // None of the 20 normal calls should have hit an unchecked reserve RPC when verified RPCs succeed.
   for (const [calledUrl] of post.mock.calls) {
     expect(reserveSet.has(calledUrl)).toBe(false)
   }
+})
+
+const okResponse = { data: { jsonrpc: '2.0', id: 1, result: RESULT } }
+const firstUrls = async (p: any, calls: number) => {
+  const first: string[] = []
+  for (let i = 0; i < calls; i++) {
+    post.mockClear()
+    await p.call({ to: TARGET, data: `0x01${i.toString(16).padStart(2, '0')}` })
+    first.push(post.mock.calls[0][0])
+  }
+  return new Set(first)
+}
+
+test('the only verified RPC goes before unchecked reserves and cooling RPCs', async () => {
+  process.env.RPC_NO_PLAYING_AROUND = ''
+  const [primary, other] = ['https://only-verified.example', 'https://other.example']
+  process.env.TESTONEVERIFIED_RPC = `${primary},${other}`
+  const p = getProvider('testoneverified' as any) as any
+  await p._isReady
+  const [verified, second] = p.rpcs
+  post.mockResolvedValue(okResponse)
+
+  p.rpcs = [verified]
+  p.reserveRpcs = [second]
+  expect(await firstUrls(p, 5)).toEqual(new Set([primary]))
+
+  p.rpcs = [verified, second]
+  p.reserveRpcs = []
+  for (let i = 0; i < 5; i++) {
+    p.rpcCooldownUntil[other] = Date.now() + 60_000
+    expect(await firstUrls(p, 1)).toEqual(new Set([primary]))
+  }
+
+  // a healthy verified RPC still takes the first call, to spread the load
+  p.rpcCooldownUntil = {}
+  expect(await firstUrls(p, 5)).toEqual(new Set([other]))
+})
+
+test.each([
+  { message: 'rate limit exceeded', coolsDown: true },
+  { message: 'execution reverted: rate limit exceeded', coolsDown: false },
+  { message: 'insufficient funds: have 14290', coolsDown: false },
+])('a JSON-RPC error "$message" cools the RPC down: $coolsDown', async ({ message, coolsDown }) => {
+  badResponse = () => ({ data: { jsonrpc: '2.0', id: 1, error: { code: -32005, message } } })
+  const p = provider()
+  p.rpcCooldownUntil = {}
+  expect(await p.call({ to: TARGET, data: '0x02' })).toBe(RESULT)
+  expect(BAD in p.rpcCooldownUntil).toBe(coolsDown)
 })

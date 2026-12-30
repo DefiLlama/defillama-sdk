@@ -50,3 +50,15 @@ test("negative-caches confirmed unpriced tokens so repeated calls skip re-fetchi
   expect(r2).toEqual({});
   expect(post).toHaveBeenCalledTimes(1);
 });
+
+test("a null entry counts as unpriced instead of becoming an entry without a price", async () => {
+  const [missing, priced] = ["ethereum:0x00000000000000000000000000000000000000fe", "ethereum:0x00000000000000000000000000000000000000fd"];
+  post.mockResolvedValueOnce({ data: { coins: { [missing]: null, [priced]: { price: 0, decimals: 18, symbol: "TOK", timestamp: 1700000124 } } } });
+
+  for (let i = 0; i < 2; i++) {
+    const prices = await getPrices([missing, priced], 1700000124);
+    expect(Object.keys(prices)).toEqual([priced]);
+    expect(prices[priced].price).toBe(0);
+  }
+  expect(post).toHaveBeenCalledTimes(1);
+});

@@ -484,6 +484,22 @@ describe('multiCall goes through the cache', () => {
     }
   })
 
+  test('without redis, values that can change skip the cache and count no misses', async () => {
+    delete process.env[ENV_KEY]
+    process.env.RPC_CALL_CACHE_IN_MEMORY = 'true'
+    process.env[ADDRESS_KEY] = 'true'
+    try {
+      const missesBefore = rpcCallCacheStats.misses
+      await multiCall({ abi: 'address:owner', calls: calls.slice(0, 2) })
+      expect(makeMultiCall).toHaveBeenCalledTimes(1)
+      expect(rpcCallCacheStats.misses).toBe(missesBefore)
+      await multiCall({ abi: 'erc20:symbol', calls: calls.slice(0, 2) })
+      expect(rpcCallCacheStats.misses).toBe(missesBefore + 2)
+    } finally {
+      delete process.env.RPC_CALL_CACHE_IN_MEMORY
+    }
+  })
+
   test('redis down: results still come from the rpc', async () => {
     redisState.failCommands = true
     const res = await multiCall({ abi: 'erc20:symbol', calls: calls.slice(0, 2) })

@@ -2,7 +2,7 @@ import { ethers } from "ethers";
 import { Chain, getProvider } from "../general";
 import convertResults from "./convertResults";
 import makeMultiCallV2 from './multicall'
-import { isContractRevert } from "./rpcCall";
+import { isContractRevert, isRpcPoolFailure } from "./rpcCall";
 import { isMulticallV3Supported, getMulticallAddress } from "./multicall3Config";
 import { formError, tronToEvmAddress } from "../util/common";
 import { getDefaultChunkSize } from "../util/env";
@@ -64,7 +64,11 @@ function flushCoalesceBucket(providerBuckets: Map<string, CoalesceBucket>, bucke
     for (let i = 0; i < entry.encodedCalls.length; i++) mergedCalls.push(entry.encodedCalls[i])
   }
 
-  executeTryAggregate(provider, multicallAddress, mergedCalls, chain, resolvedBlock).then(
+  const executeMerged = () => executeTryAggregate(provider, multicallAddress, mergedCalls, chain, resolvedBlock)
+  executeMerged().catch((e: any) => {
+    if (e?.isPoolFailure) return executeMerged() // one shared retry instead of one per caller
+    throw e
+  }).then(
     (returnValues) => {
       let offset = 0
       for (const entry of entries) {
@@ -73,7 +77,11 @@ function flushCoalesceBucket(providerBuckets: Map<string, CoalesceBucket>, bucke
         offset = end
       }
     },
-    () => {
+    (e: any) => {
+      if (e?.isPoolFailure) {
+        for (const entry of entries) entry.reject(e)
+        return
+      }
       // Isolate batch failures: retry each caller independently so one bad/gas-heavy caller never breaks peers.
       for (const entry of entries) {
         entry.executeSolo().then(entry.resolve, entry.reject)
@@ -159,6 +167,7 @@ async function executeTryAggregate(
     const raw = await provider.call({ to: multicallAddress, data: tryAggregateData, blockTag: resolvedBlock })
     errorParams.result = raw
     const decoded = TRY_AGGREGATE_INTERFACE.decodeFunctionResult(TRY_AGGREGATE_FN, raw)
+    if (decoded[0].length !== encodedCalls.length) throw new Error(`multicall returned ${decoded[0].length} results for ${encodedCalls.length} calls`)
     return decoded[0]
   } catch (e: any) {
     errorParams.isCallError = true
@@ -168,6 +177,7 @@ async function executeTryAggregate(
       // a lagging/buggy RPC returning `0x` or corrupt bytes must still be retried once.
       error.isContractFailure = !!e?.isContractFailure || isContractRevert(e)
       error.isRpcFailure = rpcCalled && !error.isContractFailure
+      error.isPoolFailure = isRpcPoolFailure(e)
     }
     throw error
   }

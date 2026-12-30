@@ -16,7 +16,7 @@ const HEALTH_CHECK_GRACE_MS = 1_500;
 const HEALTH_CHECK_SAMPLE_REGULAR = 5;
 const HEALTH_CHECK_SAMPLE_ARCHIVAL = 2;
 const REVERT_PATTERN = /revert|invalid opcode|invalid jump|stack underflow|stack overflow|bad instruction/i;
-const RATE_LIMIT_PATTERN = /429|rate limit|too many requests|throttl/i;
+const RATE_LIMIT_PATTERN = /\b429\b|rate limit|too many requests|throttl/i;
 const DEPRIORITIZED_RPC_PATTERN = /rpc\.thirdweb\.com/i;
 
 function getCooldownMs(e: any): number {
@@ -334,8 +334,9 @@ export class LlamaProvider extends FallbackProvider {
     await this._isReady
     let verifiedRunners = [...this.rpcs]
     let reserveTail: ProviderWithURL[] = []
+    let archivalTail: ProviderWithURL[] = []
     if (method === 'getLogs') {
-      // Verified archival & regular RPCs first; unchecked reserves only as last-resort fallback.
+      // Old logs are often only on archival RPCs, so even unchecked archival ones go before the regular RPCs.
       const seen = new Set<string>()
       const addUnique = (src: ProviderWithURL[], dst: ProviderWithURL[]) => {
         for (const i of src) {
@@ -344,11 +345,16 @@ export class LlamaProvider extends FallbackProvider {
           dst.push(i)
         }
       }
-      verifiedRunners = []
-      addUnique(this.archivalRPCs, verifiedRunners)
-      addUnique(this.rpcs, verifiedRunners)
-      addUnique(this.reserveArchivalRPCs, reserveTail)
+      const archival: ProviderWithURL[] = []
+      const regular: ProviderWithURL[] = []
+      const reserveArchival: ProviderWithURL[] = []
+      addUnique(this.archivalRPCs, archival)
+      addUnique(this.rpcs, regular)
+      addUnique(this.reserveArchivalRPCs, reserveArchival)
       addUnique(this.reserveRpcs, reserveTail)
+      const primary = archival.shift() ?? regular.shift() ?? reserveArchival.shift()
+      verifiedRunners = primary ? [primary, ...regular] : []
+      archivalTail = shuffleInPlace(archival).concat(shuffleInPlace(reserveArchival))
     } else if (this.reserveRpcs.length) {
       // Never mix unchecked reserve RPCs into normal healthy shuffling; keep them strictly as last-resort failover.
       const seen = new Set(verifiedRunners.map(r => r.url))
@@ -371,7 +377,7 @@ export class LlamaProvider extends FallbackProvider {
     const explicitOrder = getEnvValue('RPC_NO_PLAYING_AROUND') === 'true'
     let noPlayingAround = explicitOrder || isLlamaRPC || method === 'getLogs' || isArchivalRequest
 
-    const tail = shuffleInPlace(verifiedRunners.slice(1))
+    const tail = archivalTail.concat(shuffleInPlace(verifiedRunners.slice(1)))
     let healthyTailCount = tail.length
     let runners: ProviderWithURL[]
     if (!explicitOrder && tail.length > 0) {
@@ -398,8 +404,8 @@ export class LlamaProvider extends FallbackProvider {
     if (primaryDeprioritized && healthyTailCount > 0) {
       // Keep rate-limited public thirdweb endpoints behind healthy RPCs even when listed first.
       runners.splice(healthyTailCount, 0, primaryRunner)
-    } else if (noPlayingAround || (!explicitOrder && runners.length > 0 && DEPRIORITIZED_RPC_PATTERN.test(runners[0].url))) {
-      // if primary runner is llama.fi or alchemy (or tail starts with a deprioritized RPC), try primary first
+    } else if (noPlayingAround || healthyTailCount === 0) {
+      // primary first when it is llama.fi or alchemy, or when only deprioritized, cooling or unchecked RPCs are left behind it
       runners.unshift(primaryRunner)
     } else {
       // add it as second runner
@@ -448,7 +454,10 @@ export class LlamaProvider extends FallbackProvider {
         if (method === 'call' && jsonRpcError && REVERT_PATTERN.test(String(e?.message ?? e))) {
           if (++revertCount >= 2) break
         }
-        if (!jsonRpcError) {
+        // a contract can revert with "rate limit exceeded" too, that says nothing about the rpc
+        const message = String(e?.message ?? e)
+        const jsonRpcRateLimit = jsonRpcError && RATE_LIMIT_PATTERN.test(message) && !REVERT_PATTERN.test(message)
+        if (!jsonRpcError || jsonRpcRateLimit) {
           this.rpcCooldownUntil[runner.url] = Date.now() + getCooldownMs(e)
         }
       }

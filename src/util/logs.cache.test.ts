@@ -279,4 +279,64 @@ describe('multi-target RPC batching', () => {
       ])
     }
   })
+
+  test.each([
+    ['rate limited', ['429 too many requests', 'rate limit exceeded']],
+    ['over quota', ['daily request limit exceeded', 'monthly quota exceeded']],
+    ['refusing the key', ['invalid api key']],
+    ['down', ['Request failed with status code 503', '502 Bad Gateway']],
+  ])('does not repeat the batch per target when every RPC is %s', async (_name, messages) => {
+    cached.mockResolvedValue({})
+    rpcLogs.mockRejectedValue({ llamaRPCError: true, method: 'getLogs', errors: messages.map(error => ({ host: 'a', error })) })
+
+    await expect(getLogs({
+      chain: 'cronos', targets: [T1, T2], topic, fromBlock: 500, toBlock: 600, skipIndexer: true, skipCache: true,
+    })).rejects.toThrow(messages[0])
+    expect(rpcLogs).toHaveBeenCalledTimes(1)
+  })
+
+  test('still falls back per target when one RPC rejects the address list and another is rate limited', async () => {
+    cached.mockResolvedValue({})
+    rpcLogs.mockImplementation(async ({ target }: any) => {
+      if (Array.isArray(target)) throw { llamaRPCError: true, method: 'getLogs', errors: [
+        { host: 'a', error: '429 too many requests' }, { host: 'b', error: 'invalid params: expected string for address' },
+      ] }
+      return { output: [mkLog(target, 510)] }
+    })
+
+    const logs = await getLogs({ chain: 'cronos', targets: [T1, T2], topic, fromBlock: 500, toBlock: 600, skipIndexer: true, skipCache: true })
+    expect(logs).toHaveLength(2)
+  })
+
+  test.each([null, ''])('ignores target %p when targets are given', async (target) => {
+    cached.mockResolvedValue({})
+    await expect(getLogs({
+      chain: 'cronos', target: target as any, targets: [T1, T2], topic, fromBlock: 500, toBlock: 600, skipIndexer: true, skipCache: true,
+    })).resolves.toEqual([])
+  })
+
+  test('a range that ends before it starts returns nothing and writes no cache', async () => {
+    cached.mockResolvedValue({})
+    const logs = await getLogs({ chain: 'cronos', targets: [T1, T2], topic, fromBlock: 5000, toBlock: 1000, skipIndexer: true })
+    expect(logs).toEqual([])
+    expect(rpcLogs).not.toHaveBeenCalled()
+    expect(saved).not.toHaveBeenCalled()
+  })
+
+  test('a batched target over the storage limit is trimmed in the cache but returned whole', async () => {
+    cached.mockResolvedValue({})
+    jest.spyOn(console, 'log').mockImplementation(() => {})
+    const data = '0x' + 'ab'.repeat(1024 * 1024) // ~2MB per log, shared by reference
+    const big = Array.from({ length: 160 }, (_, i) => ({ ...mkLog(T1, 500 + i), data }))
+    rpcLogs.mockResolvedValue({ output: [...big, mkLog(T2, 510)] })
+
+    const grouped = await getLogs({ chain: 'cronos', targets: [T1, T2], topic, fromBlock: 500, toBlock: 700, flatten: false, skipIndexer: true })
+
+    expect(grouped[0]).toHaveLength(160)
+    const [large, small] = saved.mock.calls.map(call => call[1].caches[0])
+    expect(large.logs.length).toBeLessThan(160)
+    expect(large.metadata.fromBlock).toBe(Math.min(...large.logs.map((l: any) => l.blockNumber)))
+    expect(small.logs).toHaveLength(1)
+    expect(small.metadata.fromBlock).toBe(490)
+  })
 })
