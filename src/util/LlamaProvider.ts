@@ -1,6 +1,5 @@
 import { AbstractProvider, AddressLike, Block, BlockTag, FallbackProvider, Filter, FilterByBlockHash, JsonRpcProvider, Log, TransactionRequest } from "ethers";
 import providerList from '../providers.json'
-import { RATE_LIMIT_PATTERN } from './rpcErrors'
 import { getArchivalRPCs, getChainId, getChainRPCs, getEnvValue, getWhitelistedRPCs, ENV_CONSTANTS } from './env';
 import { debugLog, debugTable } from './debugLog';
 import { Chain } from "../types";
@@ -17,6 +16,7 @@ const HEALTH_CHECK_GRACE_MS = 1_500;
 const HEALTH_CHECK_SAMPLE_REGULAR = 5;
 const HEALTH_CHECK_SAMPLE_ARCHIVAL = 2;
 const REVERT_PATTERN = /revert|invalid opcode|invalid jump|stack underflow|stack overflow|bad instruction/i;
+const RATE_LIMIT_PATTERN = /\b429\b|rate[- ]?limit|too many requests|throttl|quota|compute units|(?:daily|monthly|request) (?:request )?limit/i
 // keyless public thirdweb endpoints only (the url ends at the host): `<id>.rpc.thirdweb.com/<clientId>` is somebody's own
 // keyed endpoint set through <CHAIN>_RPC and keeps the position it was given
 const DEPRIORITIZED_RPC_PATTERN = /rpc\.thirdweb\.com\/?$/i;
@@ -462,14 +462,15 @@ export class LlamaProvider extends FallbackProvider {
         // rpcPost throws the `error` object of the JSON-RPC response as is, everything else (transport, timeout,
         // malformed body) is an Error instance. Used to tell a contract revert from an rpc failure, see isContractRevert
         const jsonRpcError = !!e && !(e instanceof Error)
-        errors.push({ host: runner.url, error: (e?.message ?? e), jsonRpcError, ...getErrorDetail(e, jsonRpcError) })
-        // Require two independent RPCs to confirm an EVM revert before failing fast: a single lagging/broken node can revert on valid state
         const isRevert = jsonRpcError && REVERT_PATTERN.test(String(e?.message ?? e))
+        // a contract can revert with "rate limit exceeded" too, that says nothing about the rpc
+        const rateLimited = !isRevert && isRateLimitError(e)
+        errors.push({ host: runner.url, error: (e?.message ?? e), jsonRpcError, ...(rateLimited && { rateLimited }), ...getErrorDetail(e, jsonRpcError) })
+        // Require two independent RPCs to confirm an EVM revert before failing fast: a single lagging/broken node can revert on valid state
         if (method === 'call' && isRevert) {
           if (++revertCount >= 2) break
         }
-        // a contract can revert with "rate limit exceeded" too, that says nothing about the rpc
-        if (!jsonRpcError || (isRateLimitError(e) && !isRevert)) {
+        if (!jsonRpcError || rateLimited) {
           this.rpcCooldownUntil[runner.url] = Date.now() + getCooldownMs(e)
         }
       }

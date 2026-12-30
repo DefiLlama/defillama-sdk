@@ -1,7 +1,6 @@
 import { ethers } from "ethers"
 import { DEBUG_ENABLED, debugLog } from "../util/debugLog"
 import { getMaxParallelRequests } from "../util/env"
-import { RATE_LIMIT_PATTERN } from "../util/rpcErrors"
 
 const COUNTERS: Record<string, Counter> = {}
 
@@ -77,10 +76,7 @@ const rpcRefusedPattern = /\b503\b|ECONNREFUSED|ENOTFOUND|status code 40[13]\b|u
 export function isRpcPoolFailure(e: any): boolean {
   if (e?.llamaRPCError)
     return Array.isArray(e.errors) && e.errors.length > 0 && !isContractRevert(e)
-      && e.errors.every((i: any) => {
-        const message = String(i?.error?.message ?? i?.error)
-        return RATE_LIMIT_PATTERN.test(message) || rpcRefusedPattern.test(message)
-      })
+      && e.errors.every((i: any) => i?.rateLimited || rpcRefusedPattern.test(String(i?.error?.message ?? i?.error)))
   return /No RPCs available/i.test(String(e?.message))
 }
 

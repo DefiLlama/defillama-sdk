@@ -281,17 +281,16 @@ describe('multi-target RPC batching', () => {
   })
 
   test.each([
-    ['rate limited', ['429 too many requests', 'rate limit exceeded']],
-    ['over quota', ['daily request limit exceeded', 'monthly quota exceeded']],
-    ['refusing the key', ['invalid api key']],
-    ['down', ['Request failed with status code 503', '502 Bad Gateway']],
-  ])('does not repeat the batch per target when every RPC is %s', async (_name, messages) => {
+    ['over its limit', [{ error: 'Your app has exceeded its capacity', rateLimited: true }]],
+    ['refusing the key', [{ error: 'invalid api key' }]],
+    ['down', [{ error: 'Request failed with status code 503' }, { error: '502 Bad Gateway' }]],
+  ])('does not repeat the batch per target when every RPC is %s', async (_name, errors) => {
     cached.mockResolvedValue({})
-    rpcLogs.mockRejectedValue({ llamaRPCError: true, method: 'getLogs', errors: messages.map(error => ({ host: 'a', error })) })
+    rpcLogs.mockRejectedValue({ llamaRPCError: true, method: 'getLogs', errors })
 
     await expect(getLogs({
       chain: 'cronos', targets: [T1, T2], topic, fromBlock: 500, toBlock: 600, skipIndexer: true, skipCache: true,
-    })).rejects.toThrow(messages[0])
+    })).rejects.toThrow(errors[0].error)
     expect(rpcLogs).toHaveBeenCalledTimes(1)
   })
 
@@ -299,7 +298,7 @@ describe('multi-target RPC batching', () => {
     cached.mockResolvedValue({})
     rpcLogs.mockImplementation(async ({ target }: any) => {
       if (Array.isArray(target)) throw { llamaRPCError: true, method: 'getLogs', errors: [
-        { host: 'a', error: '429 too many requests' }, { host: 'b', error: 'invalid params: expected string for address' },
+        { host: 'a', error: '429 too many requests', rateLimited: true }, { host: 'b', error: 'invalid params: expected string for address' },
       ] }
       return { output: [mkLog(target, 510)] }
     })

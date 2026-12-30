@@ -154,12 +154,11 @@ describe('multicall3 micro-batch coalescer', () => {
     multiCall({ abi: DECIMALS, calls: [{ target: TOKEN_A }, { target: TOKEN_B }], chain: 'ethereum', skipCache: true } as any)))
 
   test.each([
-    ['rate limited', ['429 too many requests', 'rate-limit exceeded']],
-    ['over quota', ['monthly quota exceeded', 'daily request limit exceeded']],
-    ['refusing the key', ['Request failed with status code 401', 'invalid api key']],
-  ])('retries once for all callers when every RPC is %s', async (_name, messages) => {
+    ['over its limit', [{ error: 'slow down', rateLimited: true }, { error: 'rate limit exceeded', rateLimited: true }]],
+    ['refusing the key', [{ error: 'Request failed with status code 401' }, { error: 'invalid api key' }]],
+  ])('retries once for all callers when every RPC is %s', async (_name, errors) => {
     const providerCall = jest.fn(async () => {
-      throw { llamaRPCError: true, method: 'call', errors: messages.map(error => ({ host: 'a', error, jsonRpcError: true })) }
+      throw { llamaRPCError: true, method: 'call', errors }
     })
     setProvider('ethereum', { call: providerCall } as any)
 
@@ -183,7 +182,7 @@ describe('multicall3 micro-batch coalescer', () => {
   test('still splits the batch when only some RPCs are rate limited', async () => {
     const providerCall = jest.fn(async ({ data }: { data: string }) => {
       const [, calls] = TRY_AGGREGATE_IFACE.decodeFunctionData('tryAggregate', data)
-      if (calls.length > 2) throw { llamaRPCError: true, method: 'call', errors: [{ host: 'a', error: '429 too many requests' }, { host: 'b', error: 'timeout of 30000ms exceeded' }] }
+      if (calls.length > 2) throw { llamaRPCError: true, method: 'call', errors: [{ host: 'a', error: '429 too many requests', rateLimited: true }, { host: 'b', error: 'timeout of 30000ms exceeded' }] }
       return TRY_AGGREGATE_IFACE.encodeFunctionResult('tryAggregate', [calls.map(() => [true, UINT8_IFACE.encodeFunctionResult('decimals', [6])])])
     })
     setProvider('ethereum', { call: providerCall } as any)

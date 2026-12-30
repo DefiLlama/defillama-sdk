@@ -176,7 +176,7 @@ async function getPricesData(
       Object.entries(data).forEach(([PK, value]) => {
         if (value == null) return // a null entry is a coin without data, same as a key that is missing
         const pkNormalized = PK.toLowerCase()
-        priceCache[pkNormalized] = value ?? UNPRICED
+        priceCache[pkNormalized] = value
       })
 
       body.coins.forEach((PK: string) => {

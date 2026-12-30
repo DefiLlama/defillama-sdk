@@ -1,6 +1,9 @@
 import axios from 'axios'
 import { JsonRpcProvider } from 'ethers'
 import { LlamaProvider } from './LlamaProvider'
+import { getLogs } from './logs'
+import { isRpcPoolFailure } from '../abi/rpcCall'
+import { setProvider } from '../general'
 
 describe('LlamaProvider getLogs runner selection', () => {
   const originalSkipRpcCheck = process.env.SKIP_RPC_CHECK
@@ -278,6 +281,41 @@ describe('LlamaProvider getLogs runner selection', () => {
         if (before === undefined) delete process.env.RPC_NO_PLAYING_AROUND
         else process.env.RPC_NO_PLAYING_AROUND = before
       }
+    })
+  })
+
+  describe('every RPC gives the same error', () => {
+    const jsonRpc = (code: number, message: string) => async () => ({ data: { jsonrpc: '2.0', id: 1, error: { code, message } } })
+    const http = (status: number) => async () => { throw Object.assign(new Error('slow down'), { response: { status } }) }
+    const newProvider = () => new LlamaProvider({
+      providers: ['a', 'b'].map(name => ({ url: `https://${name}.example`, provider: new JsonRpcProvider(`https://${name}.example`) })),
+      archivalRPCs: [], chainId: 1, chainName: 'ethereum',
+    }, { cacheTimeout: 5_000, quorum: 1, eventQuorum: 1 })
+
+    test.each([
+      { name: 'JSON-RPC code 429', answer: jsonRpc(429, 'Your app has exceeded its capacity'), poolFailure: true },
+      { name: 'HTTP status 429', answer: http(429), poolFailure: true },
+      { name: 'a used up quota', answer: jsonRpc(-32005, 'daily request limit exceeded'), poolFailure: true },
+      { name: 'rate-limit in the message', answer: jsonRpc(-32005, 'rate-limit exceeded'), poolFailure: true },
+      { name: 'a revert that mentions a rate limit', answer: jsonRpc(3, 'execution reverted: rate limit exceeded'), poolFailure: false },
+      { name: 'an answer that is too large', answer: jsonRpc(-32000, 'response size exceeded'), poolFailure: false },
+    ])('$name counts as a pool failure: $poolFailure', async ({ answer, poolFailure }) => {
+      jest.spyOn(axios, 'post').mockImplementation(answer as any)
+      const error = await newProvider().call({ to: '0x0000000000000000000000000000000000000001', data: '0x01' }).catch(e => e)
+      expect(error.errors.length).toBeGreaterThan(0)
+      expect(isRpcPoolFailure(error)).toBe(poolFailure)
+    })
+
+    test('a batch of log targets is not repeated per target when every RPC answers with code 429', async () => {
+      const post = jest.spyOn(axios, 'post').mockImplementation(jsonRpc(429, 'Your app has exceeded its capacity') as any)
+      setProvider('ethereum', newProvider() as any)
+      const targets = [1, 2, 3].map(i => `0x${String(i).repeat(40)}`)
+      await expect(getLogs({
+        chain: 'ethereum', targets, topics: [`0x${'a'.repeat(64)}`], fromBlock: 500, toBlock: 600, skipIndexer: true, skipCache: true, entireLog: true,
+      })).rejects.toThrow('exceeded its capacity')
+      const addresses = post.mock.calls.map(([, body]: any) => body).filter(body => body.method === 'eth_getLogs').map(body => body.params[0].address)
+      expect(addresses.length).toBeGreaterThan(0)
+      expect(addresses.every(Array.isArray)).toBe(true)
     })
   })
 })

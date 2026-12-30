@@ -14,7 +14,6 @@ import { ENV_CONSTANTS } from "./env";
 import { getHash, tronToEvmAddress } from "./common";
 import { enrichEthersArgsWithNamedProperties, padTopic32 } from "./logs.decode.shared";
 import { getErrorEntries, getErrorText, isNotAboutRange, isRangeTooWideError } from "./logs.range";
-import { RATE_LIMIT_PATTERN } from "./rpcErrors";
 
 const currentVersion = "v3";
 
@@ -29,7 +28,7 @@ function shouldFallbackMultiTargetToSingle(e: any): boolean {
   if (isRangeTooWideError(e)) return true;
   return getErrorEntries(e).some((entry) => {
     const text = getErrorText(entry);
-    return !isNotAboutRange(text) && !RATE_LIMIT_PATTERN.test(text) && MULTI_TARGET_FALLBACK_RE.test(text);
+    return !entry?.rateLimited && !isNotAboutRange(text) && MULTI_TARGET_FALLBACK_RE.test(text);
   });
 }
 
