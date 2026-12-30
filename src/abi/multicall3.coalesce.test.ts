@@ -63,6 +63,28 @@ describe('multicall3 micro-batch coalescer', () => {
     expect(providerCall).toHaveBeenCalledTimes(3) // 1 combined + 2 solo retries
   })
 
+  test('a merged answer with the wrong number of results sends each caller to its own request', async () => {
+    const providerCall = jest.fn(async ({ data }: { data: string }) => {
+      const [, calls] = TRY_AGGREGATE_IFACE.decodeFunctionData('tryAggregate', data)
+      // a broken node drops the last result of a batch
+      const answered = calls.length > 1 ? calls.slice(0, -1) : calls
+      const encoded = answered.map(([target]: [string, string]) =>
+        [true, UINT8_IFACE.encodeFunctionResult('decimals', [target.toLowerCase() === TOKEN_A ? 6 : 18])])
+      return TRY_AGGREGATE_IFACE.encodeFunctionResult('tryAggregate', [encoded])
+    })
+
+    setProvider('ethereum', { call: providerCall } as any)
+
+    const [a, b] = await Promise.all([
+      makeMultiCall('function decimals() view returns (uint8)', [{ contract: TOKEN_A, params: [] }], 'ethereum', 'latest'),
+      makeMultiCall('function decimals() view returns (uint8)', [{ contract: TOKEN_B, params: [] }], 'ethereum', 'latest'),
+    ])
+
+    expect(a[0].output).toBe('6')
+    expect(b[0].output).toBe('18')
+    expect(providerCall).toHaveBeenCalledTimes(3) // 1 combined + 1 per caller
+  })
+
   test('does not double-send when an early flush runs before the queued microtask fires', async () => {
     const providerCall = jest.fn(async ({ data }: { data: string }) => {
       const [, calls] = TRY_AGGREGATE_IFACE.decodeFunctionData('tryAggregate', data)

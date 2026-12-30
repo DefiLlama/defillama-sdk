@@ -1,0 +1,149 @@
+// Unit tests for block checkpoints, earliest-block caching, >1h halt handling,
+// pruning regex ("first retained block"), null providers, and stale head caching.
+
+const mockGetBlock = jest.fn()
+let mockProviderNull = false
+
+jest.mock('../general', () => ({
+  getProvider: () => (mockProviderNull ? null : { getBlock: mockGetBlock }),
+}))
+jest.mock('./cache', () => ({
+  ...jest.requireActual('./cache'),
+  getTempLocalCache: () => ({ data: {}, saveCacheFile: () => { } }),
+}))
+
+const MOCK_CHECKPOINTS = {
+  testchain: {
+    genesis: [1, 1_700_000_000],
+    points: [
+      [1, 1_700_000_000],
+      [100_000, 1_702_592_000], // +30d, ~25.92s/block
+      [200_000, 1_705_184_000], // +60d
+    ],
+  },
+}
+
+jest.mock('./blockCheckpoints.json', () => MOCK_CHECKPOINTS, { virtual: true })
+
+function loadBlocks(): typeof import('./blocks') {
+  let mod: any
+  jest.isolateModules(() => { mod = require('./blocks') })
+  return mod
+}
+
+beforeEach(() => {
+  jest.clearAllMocks()
+  mockProviderNull = false
+  delete process.env.BLOCK_SERVICE_URL
+  delete process.env.SDK_BLOCK_SERVICE_URL
+  delete process.env.LLAMA_SDK_BLOCK_SERVICE_URL
+})
+
+describe('blocks optimizations', () => {
+  test('uses static monthly checkpoints to bracket historical lookups without calling latest or recentBlockTime', async () => {
+    const blocks = loadBlocks()
+    // Target halfway between checkpoint 100_000 (1_702_592_000) and 200_000 (1_705_184_000)
+    const targetTs = 1_703_888_000 // exact midpoint -> block 150_000
+    mockGetBlock.mockImplementation(async (h: number | string) => {
+      if (h === 'latest') throw new Error('should not query latest when bracketed by checkpoints')
+      const n = Number(h)
+      const ts = Math.round(1_702_592_000 + ((n - 100_000) * 2_592_000) / 100_000)
+      return { number: n, timestamp: ts }
+    })
+
+    const res = await blocks.lookupBlock(targetTs, { chain: 'testchain' as any, allowedTimeRange: 60 })
+    expect(res.block).toBe(150_000)
+    expect(mockGetBlock).toHaveBeenCalledTimes(1)
+    expect(mockGetBlock).not.toHaveBeenCalledWith('latest')
+  })
+
+  test('fails fast in 0 RPC calls for timestamps before static genesis checkpoint', async () => {
+    const blocks = loadBlocks()
+    await expect(
+      blocks.lookupBlock(1_699_000_000, { chain: 'testchain' as any })
+    ).rejects.toThrow(/before the earliest available block 1/)
+    expect(mockGetBlock).not.toHaveBeenCalled()
+  })
+
+  test('learns floor block timestamp at runtime (including bsc) so repeated pre-history lookups make 0 RPC calls', async () => {
+    const blocks = loadBlocks()
+    const headTs = Math.floor(Date.now() / 1000) - 10
+    const floorTs = 1_598_671_449 // BSC launch ~2020-08-29
+    mockGetBlock.mockImplementation(async (h: number | string) => {
+      if (h === 'latest') return { number: 50_000_000, timestamp: headTs }
+      const n = Number(h)
+      if (n <= 100) return { number: n, timestamp: floorTs + n * 3 }
+      return { number: n, timestamp: Math.round(floorTs + ((n - 100) * (headTs - floorTs)) / 49_999_900) }
+    })
+
+    // First pre-genesis request for BSC must throw before-history (not return block 100)
+    await expect(
+      blocks.lookupBlock(1_564_444_799, { chain: 'bsc', allowedTimeRange: 30 })
+    ).rejects.toThrow(/before the earliest available block/)
+    expect(mockGetBlock).toHaveBeenCalled()
+
+    // Second pre-genesis request hits the runtime-learned earliestKnownBlock with 0 RPC calls
+    mockGetBlock.mockClear()
+    await expect(
+      blocks.lookupBlock(1_560_000_000, { chain: 'bsc', allowedTimeRange: 30 })
+    ).rejects.toThrow(/before the earliest available block/)
+    expect(mockGetBlock).not.toHaveBeenCalled()
+  })
+
+  test('allows proven adjacent blocks N and N+1 across a >1h chain halt on non-bsc chains', async () => {
+    const blocks = loadBlocks()
+    const headTs = Math.floor(Date.now() / 1000) - 10
+    const haltBeforeTs = headTs - 10_000
+    const haltAfterTs = headTs - 1_000 // 9,000s (2.5h) gap between block 999 and 1000
+    mockGetBlock.mockImplementation(async (h: number | string) => {
+      if (h === 'latest') return { number: 1500, timestamp: headTs }
+      const n = Number(h)
+      if (n <= 999) return { number: n, timestamp: haltBeforeTs - (999 - n) * 2 }
+      return { number: n, timestamp: haltAfterTs + (n - 1000) * 2 }
+    })
+
+    // Timestamp falls 5,000s (> 1h) after block 999 and 4,000s before block 1000
+    const targetTs = haltBeforeTs + 5_000
+    const res = await blocks.lookupBlock(targetTs, { chain: 'taiko' as any, allowedTimeRange: 0 })
+    expect(res.block).toBe(999)
+    expect(res.timestamp).toBe(haltBeforeTs)
+  })
+
+  test('parses "first retained block is <N>" pruning messages (zero/reth format)', async () => {
+    const blocks = loadBlocks()
+    const headTs = Math.floor(Date.now() / 1000) - 10
+    const prunedFloor = 183_671
+    const baseTs = headTs - 500_000
+    mockGetBlock.mockImplementation(async (h: number | string) => {
+      if (h === 'latest') return { number: 300_000, timestamp: headTs }
+      const n = Number(h)
+      if (n < prunedFloor) {
+        throw new Error(`block ${n} was pruned; first retained block is ${prunedFloor} (genesis remains available)`)
+      }
+      return { number: n, timestamp: Math.round(baseTs + ((n - prunedFloor) * 500_000) / (300_000 - prunedFloor)) }
+    })
+
+    await expect(
+      blocks.lookupBlock(baseTs - 100_000, { chain: 'zero' as any, allowedTimeRange: 0 })
+    ).rejects.toThrow(/before the earliest available block 184671/)
+  })
+
+  test('fails fast on null provider and caches stale-head errors without 3x retry storms', async () => {
+    const blocks = loadBlocks()
+    mockProviderNull = true
+    await expect(blocks.getBlock('solana' as any, 1_750_000_000)).rejects.toThrow(/No RPC provider available/)
+    expect(mockGetBlock).not.toHaveBeenCalled()
+
+    // Stale head (200 minutes behind) should fail on 1st attempt and stay cached for subsequent calls
+    mockProviderNull = false
+    const staleTs = Math.floor(Date.now() / 1000) - 200 * 60
+    mockGetBlock.mockResolvedValue({ number: 1000, timestamp: staleTs })
+    await expect(blocks.getBlock('zilliqa' as any, Math.floor(Date.now() / 1000) - 600)).rejects.toThrow(/minutes behind/)
+    expect(mockGetBlock).toHaveBeenCalledTimes(1)
+
+    await expect(blocks.getBlock('zilliqa' as any, Math.floor(Date.now() / 1000) - 700)).rejects.toThrow(/minutes behind/)
+    expect(mockGetBlock).toHaveBeenCalledTimes(1)
+  })
+})
+
+export { }

@@ -50,3 +50,26 @@ test("negative-caches confirmed unpriced tokens so repeated calls skip re-fetchi
   expect(r2).toEqual({});
   expect(post).toHaveBeenCalledTimes(1);
 });
+
+// the coins api answers with a partial response when its redis layer misses a key, so a missing key is not final
+test("an unpriced token is asked again after two minutes and gets its price", async () => {
+  const token = "ethereum:0x00000000000000000000000000000000000000fe";
+  post.mockResolvedValueOnce({ data: { coins: {} } });
+  expect(await getPrices([token], 1700000456)).toEqual({});
+
+  const now = Date.now();
+  const dateNow = jest.spyOn(Date, "now").mockImplementation(() => now + 2 * 60 * 1000 + 1);
+  post.mockResolvedValueOnce({ data: { coins: { [token]: { price: 7, decimals: 18, symbol: "TOK", timestamp: 1700000456 } } } });
+  const priced = await getPrices([token], 1700000456);
+  dateNow.mockRestore();
+
+  expect(priced[token].price).toBe(7);
+  expect(post).toHaveBeenCalledTimes(2);
+});
+
+test("a null entry in the response is a coin without a price, not a priced coin", async () => {
+  const token = "ethereum:0x00000000000000000000000000000000000000fd";
+  post.mockResolvedValueOnce({ data: { coins: { [token]: null } } });
+
+  expect(await getPrices([token], 1700000789)).toEqual({});
+});

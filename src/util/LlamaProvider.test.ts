@@ -171,6 +171,50 @@ test('deprioritizes public thirdweb RPCs behind healthy RPCs even on 2-RPC chain
   expect(post.mock.calls[0][0]).toBe(HEALTHY)
 })
 
+test('a keyed thirdweb endpoint listed first is not treated as a public one', async () => {
+  const prevNoPlay = process.env.RPC_NO_PLAYING_AROUND
+  process.env.RPC_NO_PLAYING_AROUND = ''
+  const KEYED = 'https://1.rpc.thirdweb.com/myClientId'
+  const PUBLIC = 'https://public-rpc.example'
+  process.env.TESTTHIRDWEBKEYED_RPC = `${KEYED},${PUBLIC}`
+  const p = getProvider('testthirdwebkeyed' as any) as any
+  jest.clearAllMocks()
+  post.mockImplementation(async () => ({ data: { jsonrpc: '2.0', id: 1, result: [] } }))
+  // getLogs always starts with the first configured rpc
+  await p.getLogs({ address: TARGET, topics: [], fromBlock: 1, toBlock: 2 })
+  process.env.RPC_NO_PLAYING_AROUND = prevNoPlay
+  expect(post).toHaveBeenCalledTimes(1)
+  expect(post.mock.calls[0][0]).toBe(KEYED)
+})
+
+test('an unchecked reserve RPC is never tried before the only verified RPC', async () => {
+  process.env.SKIP_RPC_CHECK = ''
+  const prevNoPlay = process.env.RPC_NO_PLAYING_AROUND
+  process.env.RPC_NO_PLAYING_AROUND = ''
+  const urls = Array.from({ length: 10 }, (_, i) => `https://only-primary-verified-${i}.example`)
+  process.env.TESTRESERVEAFTERPRIMARY_RPC = urls.join(',')
+  jest.clearAllMocks()
+  // only the primary passes the health check: the other sampled rpcs are dropped, five stay in reserve unchecked
+  post.mockImplementation(async (url: string) => {
+    if (url !== urls[0]) throw new Error('connect ECONNREFUSED')
+    return { data: { jsonrpc: '2.0', id: 1, result: '0x100' } }
+  })
+  const p = getProvider('testreserveafterprimary' as any) as any
+  await p._isReady
+  process.env.SKIP_RPC_CHECK = 'true'
+  expect(p.rpcs.map((i: any) => i.url)).toEqual([urls[0]])
+  expect(p.reserveRpcs).toHaveLength(5)
+
+  jest.clearAllMocks()
+  post.mockImplementation(async () => ({ data: { jsonrpc: '2.0', id: 1, result: RESULT } }))
+  for (let i = 0; i < 20; i++) {
+    await p.call({ to: TARGET, data: `0x01${i.toString(16).padStart(2, '0')}` })
+  }
+  process.env.RPC_NO_PLAYING_AROUND = prevNoPlay
+  expect(post).toHaveBeenCalledTimes(20)
+  for (const [calledUrl] of post.mock.calls) expect(calledUrl).toBe(urls[0])
+})
+
 test('startup health check samples at most 5 regular RPCs and keeps the rest in reserve', async () => {
   process.env.SKIP_RPC_CHECK = ''
   const urls = Array.from({ length: 10 }, (_, i) => `https://sample-rpc-${i}.example`)

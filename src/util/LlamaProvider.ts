@@ -17,7 +17,9 @@ const HEALTH_CHECK_SAMPLE_REGULAR = 5;
 const HEALTH_CHECK_SAMPLE_ARCHIVAL = 2;
 const REVERT_PATTERN = /revert|invalid opcode|invalid jump|stack underflow|stack overflow|bad instruction/i;
 const RATE_LIMIT_PATTERN = /429|rate limit|too many requests|throttl/i;
-const DEPRIORITIZED_RPC_PATTERN = /rpc\.thirdweb\.com/i;
+// keyless public thirdweb endpoints only (the url ends at the host): `<id>.rpc.thirdweb.com/<clientId>` is somebody's own
+// keyed endpoint set through <CHAIN>_RPC and keeps the position it was given
+const DEPRIORITIZED_RPC_PATTERN = /rpc\.thirdweb\.com\/?$/i;
 
 function getCooldownMs(e: any): number {
   const status = e?.response?.status
@@ -398,8 +400,9 @@ export class LlamaProvider extends FallbackProvider {
     if (primaryDeprioritized && healthyTailCount > 0) {
       // Keep rate-limited public thirdweb endpoints behind healthy RPCs even when listed first.
       runners.splice(healthyTailCount, 0, primaryRunner)
-    } else if (noPlayingAround || (!explicitOrder && runners.length > 0 && DEPRIORITIZED_RPC_PATTERN.test(runners[0].url))) {
-      // if primary runner is llama.fi or alchemy (or tail starts with a deprioritized RPC), try primary first
+    } else if (noPlayingAround || healthyTailCount === 0) {
+      // if primary runner is llama.fi or alchemy, try it first. Same when no healthy verified rpc is left to go ahead of it:
+      // what follows is deprioritized, cooling down or an unchecked reserve, and none of those may be tried before the primary
       runners.unshift(primaryRunner)
     } else {
       // add it as second runner
