@@ -79,6 +79,20 @@ describe('block cache limit', () => {
 
     await blocks.getTimestamp(head + 1, 'ethereum')
     expect(cachedCount('ethereum')).toBe(limit)
+    expect(mockCache.ethereum[head + 1]).toBeDefined()
+    expect(mockCache.ethereum[head - limit + 1]).toBeUndefined()
+  })
+
+  test('adding the same block twice to a full cache drops one block', async () => {
+    const { getTimestamp } = loadBlocks()
+    for (let i = 0; i < limit; i++) await getTimestamp(head - i, 'ethereum')
+
+    mockRequests = []
+    await Promise.all([getTimestamp(head + 1, 'ethereum'), getTimestamp(head + 1, 'ethereum')])
+    expect(mockRequests).toEqual([head + 1, head + 1]) // both were asked for before either was cached
+    expect(cachedCount('ethereum')).toBe(limit)
+    expect(mockCache.ethereum[head]).toBeUndefined() // added first
+    expect(mockCache.ethereum[head - 1]).toBeDefined()
   })
 
   test('exact lookups stay right while the cache is full', async () => {
