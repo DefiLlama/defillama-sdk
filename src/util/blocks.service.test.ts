@@ -25,17 +25,23 @@ function loadBlocks(): typeof import('./blocks') {
   return mod
 }
 
-type Answer = [status: number, body: string]
+type Answer = [status: number, body: string, cacheControl?: string]
 const json = (body: any) => JSON.stringify(body)
-const found = (timestamp: number): Answer => [200, json({ block: 123, timestamp })]
+// the headers block-service sends: a settled answer never changes, one that is only the chain head so far lives a few seconds
+const settled = 'public, max-age=31536000, immutable'
+const provisional = 'public, max-age=5'
+const found = (timestamp: number, cacheControl = settled): Answer => [200, json({ block: 123, timestamp }), cacheControl]
 
 let answer: (chain: string, timestamp: number) => Answer
 let asked: string[] = []
 const server = http.createServer((req, res) => {
   const [, , chain, timestamp] = req.url!.split('/')
   asked.push(chain)
-  const [status, body] = answer(chain, Number(timestamp))
-  res.writeHead(status, { 'content-type': body.startsWith('{') ? 'application/json' : 'text/plain' })
+  const [status, body, cacheControl] = answer(chain, Number(timestamp))
+  res.writeHead(status, {
+    'content-type': body.startsWith('{') ? 'application/json' : 'text/plain',
+    ...(cacheControl ? { 'cache-control': cacheControl } : {}),
+  })
   res.end(body)
 })
 
@@ -102,6 +108,35 @@ describe('block-service errors', () => {
     expect(a.block).toBe(123)
     expect(b.block).toBe(123)
     expect(c.block).toBe(123)
+  })
+
+  test('a settled answer is remembered: the same lookup again sends no request', async () => {
+    const ts = headTs - 30_000
+    answer = (_chain, timestamp) => found(timestamp)
+    const first = await blocks.lookupBlock(ts, { chain: 'ethereum' })
+    for (let i = 0; i < 5; i++) expect(await blocks.lookupBlock(ts, { chain: 'ethereum' })).toEqual(first)
+    expect(asked).toEqual(['ethereum'])
+
+    // still answered while the service is paused after failures on other lookups
+    answer = () => [500, json({ error: 'boom' })]
+    for (const chain of ['bsc', 'polygon', 'arbitrum']) await look(chain)
+    asked = []
+    expect(await blocks.lookupBlock(ts, { chain: 'ethereum' })).toEqual(first)
+    expect(asked).toEqual([])
+  })
+
+  test('an answer that is only the chain head so far is asked again', async () => {
+    const ts = headTs - 30_000
+    answer = (_chain, timestamp) => found(timestamp, provisional)
+    await blocks.lookupBlock(ts, { chain: 'ethereum' })
+    await blocks.lookupBlock(ts, { chain: 'ethereum' })
+    expect(asked).toEqual(['ethereum', 'ethereum'])
+
+    answer = (_chain, timestamp) => [200, json({ block: 123, timestamp })] // no Cache-Control at all
+    asked = []
+    await blocks.lookupBlock(ts - 600, { chain: 'ethereum' })
+    await blocks.lookupBlock(ts - 600, { chain: 'ethereum' })
+    expect(asked).toEqual(['ethereum', 'ethereum'])
   })
 
   test('accepts a valid block-service answer across a >1h chain halt without counting it as a failure', async () => {

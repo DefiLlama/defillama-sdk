@@ -108,6 +108,122 @@ const priceCacheAll: { [timestamp: string]: { [PK: string]: any } } = {
 const mcapCacheAll: { [timestamp: string]: { [PK: string]: any } } = {};
 const inflightCoins = new Map<string, Promise<void>>();
 
+// Micro-batch concurrent getPrices/getMcaps requests sharing (dataType, timestamp) within a short window
+// so parallel adapters requesting 1-5 coins each collapse into a single POST (up to `bodySize` keys).
+const coalesceWindowMs = (() => {
+  const raw = process.env.COINS_COALESCE_MS;
+  if (raw === undefined || raw === "") return 10;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? n : 10;
+})();
+
+type PendingCoinsBatch = {
+  bucketKey: string;
+  dataType: "price" | "mcap";
+  timestamp: number | "now";
+  timestampString: string;
+  subRoute: string;
+  priceCache: { [PK: string]: any };
+  keysByNorm: Map<string, string>; // normalized -> first caller's PK string
+  trackedInflightKeys: string[];
+  promise: Promise<void>;
+  resolve: () => void;
+  reject: (e: any) => void;
+  timer?: ReturnType<typeof setTimeout>;
+};
+
+const pendingBatches = new Map<string, PendingCoinsBatch>();
+
+function flushCoinsBatch(batch: PendingCoinsBatch) {
+  if (pendingBatches.get(batch.bucketKey) !== batch) return;
+  pendingBatches.delete(batch.bucketKey);
+  if (batch.timer) { clearTimeout(batch.timer); batch.timer = undefined; }
+
+  const keys = Array.from(batch.keysByNorm.values());
+  const bodies = getBodies(keys, batch.timestamp);
+
+  runInPromisePool({
+    items: bodies,
+    concurrency: 10,
+    processor: async (body: any) => {
+      if (!body.coins.length) return;
+      const res = await fetchWithProFallback(body, batch.subRoute);
+      const data = batch.dataType === "price" ? res.data.coins : res.data;
+
+      const liveCache = (batch.dataType === "price" ? priceCacheAll : mcapCacheAll)[batch.timestampString];
+      Object.entries(data).forEach(([PK, value]) => {
+        if (value == null) return; // a null entry is a coin without data, same as a key that is missing
+        const pkNormalized = PK.toLowerCase();
+        batch.priceCache[pkNormalized] = value;
+        if (liveCache && liveCache !== batch.priceCache) liveCache[pkNormalized] = value;
+      });
+
+      body.coins.forEach((PK: string) => {
+        const pkNormalized = PK.toLowerCase();
+        const coinData = readCachedCoin(batch.priceCache, pkNormalized);
+        if (coinData === undefined) {
+          // only after a successful response, and only for unpricedTTL
+          const marker = new Unpriced(Date.now() + unpricedTTL);
+          batch.priceCache[pkNormalized] = marker;
+          if (liveCache && liveCache !== batch.priceCache) liveCache[pkNormalized] = marker;
+        }
+      });
+    },
+  }).then(
+    () => batch.resolve(),
+    (err) => batch.reject(err),
+  ).finally(() => {
+    for (const k of batch.trackedInflightKeys) {
+      if (inflightCoins.get(k) === batch.promise) inflightCoins.delete(k);
+    }
+  });
+}
+
+function enqueueCoinsFetch(
+  keys: string[],
+  timestamp: number | "now",
+  timestampString: string,
+  dataType: "price" | "mcap",
+  subRoute: string,
+  priceCache: { [PK: string]: any },
+): Promise<void> {
+  const bucketKey = `${dataType}:${timestampString}`;
+  let batch = pendingBatches.get(bucketKey);
+  if (!batch) {
+    let resolve!: () => void;
+    let reject!: (e: any) => void;
+    const promise = new Promise<void>((res, rej) => { resolve = res; reject = rej; });
+    promise.catch(() => {}); // prevent unhandledRejection if no waiter is attached yet
+    batch = {
+      bucketKey, dataType, timestamp, timestampString, subRoute, priceCache,
+      keysByNorm: new Map(),
+      trackedInflightKeys: [],
+      promise, resolve, reject,
+    };
+    pendingBatches.set(bucketKey, batch);
+  }
+
+  for (const PK of keys) {
+    const pkNormalized = PK.toLowerCase();
+    if (batch.keysByNorm.has(pkNormalized)) continue;
+    batch.keysByNorm.set(pkNormalized, PK);
+    const inflightKey = `${dataType}:${timestampString}:${pkNormalized}`;
+    inflightCoins.set(inflightKey, batch.promise);
+    batch.trackedInflightKeys.push(inflightKey);
+  }
+
+  if (coalesceWindowMs <= 0 || batch.keysByNorm.size >= bodySize) {
+    flushCoinsBatch(batch);
+  } else if (!batch.timer) {
+    const b = batch;
+    // never unref this timer: callers are waiting on the flush, and when it is the only thing pending (a script whose
+    // last step is getPrices) an unref'd timer lets node exit with code 0 before a single request is sent
+    b.timer = setTimeout(() => flushCoinsBatch(b), coalesceWindowMs);
+  }
+
+  return batch.promise;
+}
+
 export async function getPrices(readKeys: string[], timestamp: number | "now"): Promise<{ [address: string]: CoinsApiData }> {
   return getPricesData(readKeys, timestamp, "price") as any
 }
@@ -164,49 +280,10 @@ async function getPricesData(
     }
   }
 
-  const bodies = getBodies(toFetch, timestamp);
-  const fetchPromise = bodies.length ? runInPromisePool({
-    items: bodies,
-    concurrency: 10,
-    processor: async (body: any) => {
-      if (!body.coins.length) return;
-      const res = await fetchWithProFallback(body, subRoute);
-      const data = dataType === "price" ? res.data.coins : res.data
-
-      Object.entries(data).forEach(([PK, value]) => {
-        if (value == null) return // a null entry is a coin without data, same as a key that is missing
-        const pkNormalized = PK.toLowerCase()
-        priceCache[pkNormalized] = value
-      })
-
-      body.coins.forEach((PK: string) => {
-        const pkNormalized = PK.toLowerCase()
-        const coinData = readCachedCoin(priceCache, pkNormalized)
-        if (coinData !== undefined && coinData !== UNPRICED) {
-          for (const orig of originalsByNorm.get(pkNormalized) ?? [PK]) {
-            aggregatedRes[orig] = { ...coinData, PK: orig }
-          }
-        } else if (coinData === undefined) {
-          // only after a successful response, and only for unpricedTTL
-          priceCache[pkNormalized] = new Unpriced(Date.now() + unpricedTTL);
-        }
-      })
-    },
-  }) : undefined;
-
-  if (fetchPromise) {
-    const trackedKeys = toFetch.map(PK => `${dataType}:${timestampString}:${PK.toLowerCase()}`);
-    // Preserve rejection so concurrent waiters rethrow the same failure instead of caching empty/unpriced results
-    const shared = fetchPromise.then(() => undefined);
-    shared.catch(() => {}); // prevent unhandledRejection if no concurrent waiter awaits `shared`
-    for (const k of trackedKeys) inflightCoins.set(k, shared);
-    try {
-      await fetchPromise;
-    } finally {
-      for (const k of trackedKeys) {
-        if (inflightCoins.get(k) === shared) inflightCoins.delete(k);
-      }
-    }
+  if (toFetch.length) {
+    const batchPromise = enqueueCoinsFetch(toFetch, timestamp, timestampString, dataType, subRoute, priceCache);
+    toWait.add(batchPromise);
+    for (const PK of toFetch) waitedNorms.push(PK.toLowerCase());
   }
 
   if (toWait.size) {

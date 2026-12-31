@@ -74,7 +74,7 @@ async function main() {
     })
 
   // trim/remove mainnet|-mainnet|_mainnet from short names, preliminary rpc filtering
-  const rpcFilterRegex = /(wss\:|ws\:|terminet\.io|huobichain\.com|getblock\.io|bitstack\.com|nodereal.io\/v1|pokt\.network|histori\.xyz|chainstacklabs\.com|owlracle\.info|blastapi\.io)/
+  const rpcFilterRegex = /(wss\:|ws\:|terminet\.io|huobichain\.com|getblock\.io|bitstack\.com|nodereal.io\/v1|pokt\.network|histori\.xyz|chainstacklabs\.com|owlracle\.info|blastapi\.io|maticvigil\.com|binance\.llamarpc\.com|rpc\.xdaichain\.com|xdai\.poanetwork\.dev|dai\.poa\.network|cronos-mainnet-rpcaas\.blockdaemon\.tech|cronosrpc-1\.xstaking\.sg)/
   chainData.forEach((i: any) => {
 
     if (currentChainsSet.has(i.shortName)) {
@@ -153,11 +153,12 @@ async function main() {
       }
     })
     let filtered = Array.from(new Set(filterRPCs(i.rpc)));
-    // Public thirdweb RPCs rate-limit aggressively (HTTP 429); keep them last as fallback rather than dropping them
+    // Chronically 403/429 public RPCs are sorted last as fallback rather than dropped,
     // so chains whose remaining RPCs were not health-checked never lose their only working endpoint.
-    const nonThirdweb = filtered.filter((u: string) => !/rpc\.thirdweb\.com/i.test(u));
-    const thirdweb = filtered.filter((u: string) => /rpc\.thirdweb\.com/i.test(u));
-    i.rpc = nonThirdweb.concat(thirdweb);
+    const deprioritizedRe = /(?:rpc\.thirdweb\.com\/?$|(?:^|\/\/)(?:public\.)?1rpc\.io\/|rpc\.swiftnodes\.io\/|\.api\.onfinality\.io\/public\/?$|\.gateway\.tatum\.io\/?$)/i;
+    const preferred = filtered.filter((u: string) => !deprioritizedRe.test(u));
+    const deprioritized = filtered.filter((u: string) => deprioritizedRe.test(u));
+    i.rpc = preferred.concat(deprioritized);
   });
   Object.keys(providerList).forEach((i: any) => {
     if (!providerList[i].rpc.length) delete providerList[i]
@@ -216,8 +217,8 @@ function filterRPCs(rpc: string[]): string[] {
     if (i.endsWith('/demo')) return false // remove demo rpc
     if (!i.startsWith('http')) return false // remove demo rpc
     if (i.includes('$')) return false // remove anything where api key is injected
-    // reject websocket, http, testnet, devnet, and anything with '='
-    if (/(wss\:|ws\:|http\:|test|devnet|terminet|huobichain|getblock|bitstack|nodereal.io\/v1|pokt\.network|ankr\.com|histori\.xyz|chainstacklabs|owlracle|blastapi|routeme|\=)/.test(i)) return false // remove anything with blacklisted words
+    // reject websocket, http, testnet, devnet, shut-down domains, and anything with '='
+    if (/(wss\:|ws\:|http\:|test|devnet|terminet|huobichain|getblock|bitstack|nodereal.io\/v1|pokt\.network|ankr\.com|histori\.xyz|chainstacklabs|owlracle|blastapi|routeme|maticvigil\.com|binance\.llamarpc\.com|rpc\.xdaichain\.com|xdai\.poanetwork\.dev|dai\.poa\.network|cronos-mainnet-rpcaas\.blockdaemon\.tech|cronosrpc-1\.xstaking\.sg|\=)/.test(i)) return false // remove anything with blacklisted words
     return true
   }).map((i: string) => {
     if (i.endsWith('/')) return i.slice(0, -1)

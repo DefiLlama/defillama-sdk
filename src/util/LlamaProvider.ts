@@ -17,9 +17,9 @@ const HEALTH_CHECK_SAMPLE_REGULAR = 5;
 const HEALTH_CHECK_SAMPLE_ARCHIVAL = 2;
 const REVERT_PATTERN = /revert|invalid opcode|invalid jump|stack underflow|stack overflow|bad instruction/i;
 const RATE_LIMIT_PATTERN = /\b429\b|rate[- ]?limit|too many requests|throttl|quota|compute units|(?:daily|monthly|request) (?:request )?limit/i
-// keyless public thirdweb endpoints only (the url ends at the host): `<id>.rpc.thirdweb.com/<clientId>` is somebody's own
-// keyed endpoint set through <CHAIN>_RPC and keeps the position it was given
-const DEPRIORITIZED_RPC_PATTERN = /rpc\.thirdweb\.com\/?$/i;
+// Keyless public endpoints that chronically return 403/429 in production: push them behind real RPCs
+// during startup sampling and ordering (keyed endpoints with a client path suffix keep their configured position).
+const DEPRIORITIZED_RPC_PATTERN = /(?:rpc\.thirdweb\.com\/?$|(?:^|\/\/)(?:public\.)?1rpc\.io\/|rpc\.swiftnodes\.io\/|\.api\.onfinality\.io\/public\/?$|\.gateway\.tatum\.io\/?$)/i;
 
 // alchemy sends its rate limit as a JSON-RPC error with code 429
 function isRateLimitError(e: any): boolean {

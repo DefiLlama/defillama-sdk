@@ -73,3 +73,43 @@ test("a null entry in the response is a coin without a price, not a priced coin"
 
   expect(await getPrices([token], 1700000789)).toEqual({});
 });
+
+test("coalesces concurrent getPrices calls for different tokens into a single POST request", async () => {
+  const t1 = "ethereum:0x00000000000000000000000000000000000000a1";
+  const t2 = "ethereum:0x00000000000000000000000000000000000000a2";
+  post.mockResolvedValueOnce({
+    data: {
+      coins: {
+        [t1]: { price: 10, decimals: 18, symbol: "A1", timestamp: 1700000999 },
+        [t2]: { price: 20, decimals: 6, symbol: "A2", timestamp: 1700000999 },
+      },
+    },
+  });
+
+  const [r1, r2] = await Promise.all([
+    getPrices([t1], 1700000999),
+    getPrices([t2], 1700000999),
+  ]);
+
+  expect(post).toHaveBeenCalledTimes(1);
+  expect(post.mock.calls[0][1].coins).toEqual([t1, t2]);
+  expect(r1[t1].price).toBe(10);
+  expect(r2[t2].price).toBe(20);
+});
+
+test("the batching timer keeps the process alive: a script whose last step is getPrices still gets its answer", async () => {
+  const token = "ethereum:0x00000000000000000000000000000000000000b1";
+  post.mockResolvedValueOnce({
+    data: { coins: { [token]: { price: 3, decimals: 18, symbol: "B1", timestamp: 1700001234 } } },
+  });
+
+  const setTimeoutSpy = jest.spyOn(global, "setTimeout");
+  const pending = getPrices([token], 1700001234);
+  const timers = setTimeoutSpy.mock.results.map(r => r.value as NodeJS.Timeout);
+  setTimeoutSpy.mockRestore();
+
+  // an unref'd timer lets node exit with code 0 before the request is sent when nothing else is pending
+  expect(timers.length).toBe(1);
+  expect(timers[0].hasRef()).toBe(true);
+  expect((await pending)[token].price).toBe(3);
+});
