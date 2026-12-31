@@ -1,3 +1,4 @@
+import axios from "axios";
 import {
   CHAINS, utxoChains, isUtxoChain, getEndpoints, getChainConfig, PROVIDER_KINDS,
   toBaseUnits, fromBaseUnits, toBigInt, isBitcoinAddress, parseBlockstreamAddressStats, parseBalanceResponse,
@@ -152,6 +153,109 @@ describe('chains.utxo pure helpers', () => {
   })
 })
 
+describe('chains.utxo zecblock (zcash)', () => {
+  // Trimmed from GET https://api.zecblock.com/v1/addresses/t1VscjxQX2pvPjXCyUAFZxXMAU4BtKr9KGv?limit=3 (2 pages)
+  const address = 't1VscjxQX2pvPjXCyUAFZxXMAU4BtKr9KGv'
+  const summary = { address, balance: '34518643969914', balanceZat: '34518643969914', txCount: 6 }
+  const page1 = () => ({
+    data: {
+      ...summary,
+      transactions: [
+        { txid: '4b77caec8a749bb4cdf56a030679f11facbd33a4eb28c257fd0246132ea97a67', blockHeight: 3545461, blockTime: '1793987823', netChange: -30000000010000 },
+        { txid: '56517ed67b225cdb6d9f24c8d42efdcab822d4c957c092443bd7c59bbb1cee28', blockHeight: 3538988, blockTime: '1793599533', netChange: -10000000010000 },
+        { txid: '603cba7305ecaf44b8d3f46e3393456c04cc08884436d5f702372fac167b949b', blockHeight: 3538658, blockTime: '1793575228', netChange: -2000000010000 },
+      ],
+      pagination: { page: 1, limit: 3, total: 6, hasNext: true, nextCursor: 'cursor-2' },
+    },
+  })
+  const page2 = () => ({
+    data: {
+      ...summary,
+      transactions: [
+        { txid: '570f54fee439b64b833d173a7840732b12b710db723aee90802426b2fbeffcd5', blockHeight: 3538431, blockTime: '1793557274', netChange: 76518643999914 },
+        { txid: '6a21c205ba4641573dbc4afe1416ed487412d89bd9aac1706f996b11a2dc00d2', blockHeight: 692048, blockTime: '1578999416', netChange: -299997740 },
+        { txid: '77b9a407b62ac3c5b8b35137f8cbf1eed12266be5b21f59aed74a6dd56958265', blockHeight: 431519, blockTime: '1542633851', netChange: 299997740 },
+      ],
+      pagination: { page: 2, limit: 3, total: 6, hasNext: false, nextCursor: null },
+    },
+  })
+  const unavailable = () => Object.assign(new Error('Request failed with status code 503'), { response: { status: 503 } })
+  const { sleepMs } = CHAINS.zcash
+  let get: jest.SpyInstance
+
+  /** answer zecblock requests with `pages` (by page number), fail every other host */
+  const serve = (...pages: any[]) => get.mockImplementation(async (url: string, config: any) => {
+    if (!url.startsWith('https://api.zecblock.com/v1/addresses/')) throw unavailable()
+    const page = pages[(config?.params?.page ?? 1) - 1]
+    if (page instanceof Error || !page) throw page ?? unavailable()
+    return { data: page }
+  })
+
+  beforeEach(() => {
+    CHAINS.zcash.sleepMs = 0
+    get = jest.spyOn(axios, 'get')
+  })
+  afterEach(() => {
+    CHAINS.zcash.sleepMs = sleepMs
+    get.mockRestore()
+  })
+
+  test('parseBalanceResponse reads zatoshi strings and never turns a missing balance into 0', () => {
+    const opts = { address, decimals: 8 }
+    expect(parseBalanceResponse(page1(), opts)).toBe('34518643969914')
+    // unused address: `balance` only
+    expect(parseBalanceResponse({ data: { address, balance: '0', txCount: 0, transactions: [] } }, opts)).toBe('0')
+    // unified address: the balance is not public
+    expect(() => parseBalanceResponse({ data: { address: 'u1abc', type: 'unified', balance: null } }, opts)).toThrow(/no public balance/)
+  })
+
+  test('getBalance falls through to zecblock and throws when it fails too', async () => {
+    serve(page1())
+    await expect(getBalance({ chain: 'zcash', address, retries: 1 })).resolves.toBe('34518643969914')
+    serve(unavailable())
+    await expect(getBalance({ chain: 'zcash', address, retries: 1 })).rejects.toThrow(/all explorers failed/)
+  })
+
+  test('getBitcoinBalanceAt undoes the txs mined after the timestamp', async () => {
+    serve(page1(), page2())
+    // expected values: running sums of the net changes, oldest first
+    const expected: [number, string][] = [
+      [1793987823, '34518643969914'],
+      [1793987822, '64518643979914'],
+      [1793599532, '74518643989914'],
+      [1793575227, '76518643999914'],
+      [1793557273, '0'],
+      [1578999415, '299997740'],
+      [1542633850, '0'],
+    ]
+    for (const [timestamp, balance] of expected)
+      expect([timestamp, await getBitcoinBalanceAt({ chain: 'zcash', address, timestamp })]).toEqual([timestamp, balance])
+    expect(get.mock.calls[get.mock.calls.length - 1][1].params).toEqual({ limit: 100, page: 2, cursor: 'cursor-2' })
+  })
+
+  test('getBitcoinBalanceAt reads only the pages newer than the timestamp', async () => {
+    serve(page1(), page2())
+    await getBitcoinBalanceAt({ chain: 'zcash', address, timestamp: 1793700000 })
+    expect(get).toHaveBeenCalledTimes(1)
+  })
+
+  test('getBitcoinBalanceAt throws instead of returning a partial balance', async () => {
+    const at = (timestamp: number, maxPages?: number) => getBitcoinBalanceAt({ chain: 'zcash', address, timestamp, maxPages })
+    serve(page1(), Object.assign(new Error('Request failed with status code 409'), { response: { status: 409 } }))
+    await expect(at(1500000000)).rejects.toThrow(/409/)
+    serve(page1(), page2())
+    await expect(at(1500000000, 1)).rejects.toThrow(/more than 1 pages/)
+    const outOfSync = page1()
+    outOfSync.data.txCount = 7
+    serve(outOfSync, page2())
+    await expect(at(1500000000)).rejects.toThrow(/out of sync/)
+    const short = page2()
+    short.data.transactions.pop()
+    serve(page1(), short)
+    await expect(at(1500000000)).rejects.toThrow(/incomplete/)
+  })
+})
+
 describe('chains.utxo live (public explorers)', () => {
   jest.setTimeout(60_000)
 
@@ -207,6 +311,12 @@ describe('chains.utxo live (public explorers)', () => {
   test('getBalance zcash (ECC dev fund address, transparent)', async () => {
     const balance = await getBalance({ chain: 'zcash', address: 't3LmX1cxWPPPqL4TZHx42HU3U5ghbFjRiif' })
     expect(isNumericString(balance)).toBe(true)
+  })
+
+  test('getBitcoinBalanceAt zcash (historical, zecblock)', async () => {
+    // blockbook balancehistory gives the same running balance
+    const balance = await getBitcoinBalanceAt({ chain: 'zcash', address: 't1VscjxQX2pvPjXCyUAFZxXMAU4BtKr9KGv', timestamp: 1793599533 })
+    expect(balance).toBe('64518643979914')
   })
 
   test('getBalance bitcoincash accepts cashaddr and legacy forms of the genesis address', async () => {

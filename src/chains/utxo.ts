@@ -1,7 +1,7 @@
 /**
  * Balance client for bitcoin-like UTXO chains via public explorer APIs
  * (esplora/blockstream, mempool.space, blockbook, blockcypher, tatum, insight,
- * whatsonchain, blockchair, haskoin, kaspa REST, mvcapi).
+ * whatsonchain, blockchair, haskoin, kaspa REST, mvcapi, zecblock).
  *
  * Replaces the chain access parts of:
  *   - DefiLlama-Adapters  projects/helper/chain/bitcoin.js (getBalanceNow,
@@ -36,7 +36,7 @@ import { getEndpoints as resolveEndpoints, getLimiter, httpGet, httpPost, runInC
 // config
 // ---------------------------------------------------------------------------
 
-export type ProviderKind = 'esplora' | 'blockbook' | 'blockcypher' | 'tatum' | 'insight' | 'whatsonchain' | 'blockchair' | 'haskoin' | 'kaspa' | 'mvc'
+export type ProviderKind = 'esplora' | 'blockbook' | 'blockcypher' | 'tatum' | 'insight' | 'whatsonchain' | 'blockchair' | 'haskoin' | 'kaspa' | 'mvc' | 'zecblock'
 
 export interface UtxoChainConfig {
   decimals: number
@@ -89,9 +89,10 @@ export const CHAINS: Record<string, UtxoChainConfig> = {
   zcash: {
     decimals: 8,
     // blockchair free tier: ~30 req/min per IP; zelcore blockbook is unthrottled; nownodes needs NOWNODES_API_KEY.
+    // zecblock is keyless, 600 req/min shared by all keyless clients; also serves getBitcoinBalanceAt for zcash.
     // Dead or gated as of 2026-10: zcha.in, zcashblockexplorer.com, zcashnetwork.info, zcashexplorer.app (403),
     // trezor blockbooks (cloudflare), ankr zec_blockbook (plan-gated), cryptoid (no zec), tatum (no zec), 3xpl (token)
-    endpoints: ['https://api.blockchair.com/zcash', 'https://blockbook.zec.zelcore.io/api/v2', 'https://zecbook.nownodes.io/api/v2'],
+    endpoints: ['https://api.blockchair.com/zcash', 'https://blockbook.zec.zelcore.io/api/v2', 'https://api.zecblock.com/v1', 'https://zecbook.nownodes.io/api/v2'],
     concurrency: 1,
     sleepMs: 5000,
   },
@@ -110,7 +111,7 @@ export const CHAINS: Record<string, UtxoChainConfig> = {
 /** Built-in chains; env-defined chains (see `getChainConfig`) are not listed here. */
 export const utxoChains: string[] = Object.keys(CHAINS)
 
-export const PROVIDER_KINDS: ProviderKind[] = ['esplora', 'blockbook', 'blockcypher', 'tatum', 'insight', 'whatsonchain', 'blockchair', 'haskoin', 'kaspa', 'mvc']
+export const PROVIDER_KINDS: ProviderKind[] = ['esplora', 'blockbook', 'blockcypher', 'tatum', 'insight', 'whatsonchain', 'blockchair', 'haskoin', 'kaspa', 'mvc', 'zecblock']
 const ENV_CHAIN_DEFAULT_DECIMALS = 8
 const ENV_CHAIN_DEFAULT_CONCURRENCY = 5
 
@@ -328,6 +329,13 @@ export function parseBalanceResponse(json: any, { address, decimals }: { address
     if (typeof json.confirmed !== 'number' && typeof json.confirmed !== 'string') throw new Error(`utxo: unexpected balance response for ${address}`)
     return toBigInt(json.confirmed).toString()
   }
+  // zecblock: `{ data: { address, balance, balanceZat } }`, zatoshi strings (`balanceZat` is absent for unused
+  // addresses, `balance` is null for shielded ones, which must not be read as 0)
+  if (typeof json.data?.address === 'string' && json.data.balance !== undefined) {
+    const zats = json.data.balanceZat ?? json.data.balance
+    if (typeof zats !== 'string' || !/^\d+$/.test(zats)) throw new Error(`utxo: zecblock has no public balance for ${address}`)
+    return zats
+  }
   // blockchair dashboards
   const blockchair = json.data?.[address]?.address
   if (blockchair && blockchair.balance !== undefined) return toBigInt(blockchair.balance).toString()
@@ -367,6 +375,7 @@ const PROVIDERS: Provider[] = [
   { kind: 'haskoin', match: /haskoin/i, balancePath: (a) => `/address/${a}/balance` },
   { kind: 'kaspa', match: /kaspa/i, balancePath: (a) => `/addresses/${encodeURIComponent(a)}/balance` },
   { kind: 'mvc', match: /mvcapi\.com/i, balancePath: (a) => `/address/${a}/balance` },
+  { kind: 'zecblock', match: /zecblock\.com/i, balancePath: (a) => `/addresses/${a}?limit=1` },
   { kind: 'blockbook', match: /blockbook/i, balancePath: (a) => `/address/${a}` },
   { kind: 'esplora', match: /blockstream\.info|mempool\.space|litecoinspace\.org/i, balancePath: (a) => `/address/${a}` },
 ]
@@ -601,8 +610,11 @@ export async function getAddressTxs({ chain = DEFAULT_CHAIN, address, lastSeenTx
  * the current utxo set is filtered by `block_time`; otherwise every confirmed tx is
  * replayed (vout adds, vin.prevout subtracts) until the page list is exhausted.
  * Unconfirmed txs (no `block_time`) are ignored.
+ * Chains without an esplora endpoint but with a zecblock one (zcash) use `getZecblockBalanceAt`.
  */
 export async function getBitcoinBalanceAt({ chain = DEFAULT_CHAIN, address, timestamp, maxPages }: { chain?: string, address: string, timestamp: number, maxPages?: number }): Promise<string> {
+  const kinds = getEndpoints({ chain }).map(e => detectProvider(e, chain).kind)
+  if (!kinds.includes('esplora') && kinds.includes('zecblock')) return getZecblockBalanceAt({ chain, address, timestamp, maxPages })
   const now = Date.now() / 1e3
   let balance = BigInt(0)
   if (timestamp > now - RECENT_WINDOW_SECONDS) {
@@ -632,6 +644,54 @@ export async function getBitcoinBalanceAt({ chain = DEFAULT_CHAIN, address, time
     txs = await getAddressTxs({ chain, address, lastSeenTxid: txs[txs.length - 1].txid })
   }
   return balance.toString()
+}
+
+/** zecblock `/addresses/{addr}` page size limit */
+const ZECBLOCK_PAGE_SIZE = 100
+/**
+ * Block times are not strictly increasing: a zcash block may be stamped up to 90 minutes
+ * ahead of the median time past, so an older block can carry a later time than a newer one.
+ */
+const ZECBLOCK_TIME_MARGIN_SECONDS = 2 * 60 * 60
+
+/**
+ * Balance at `timestamp` from the zecblock address history (newest first): starts from the
+ * current confirmed balance and undoes the net change of every tx mined after `timestamp`,
+ * so only the pages newer than `timestamp` are read. Throws rather than return a partial result.
+ */
+async function getZecblockBalanceAt({ chain, address, timestamp, maxPages }: { chain: string, address: string, timestamp: number, maxPages?: number }): Promise<string> {
+  const { decimals } = getConfig(chain)
+  const endpoints = getEndpoints({ chain }).filter(e => detectProvider(e, chain).kind === 'zecblock')
+  let balance: bigint | undefined
+  let seen = 0
+  let cursor: string | undefined
+  for (let page = 1; ; page++) {
+    if (maxPages !== undefined && page > maxPages) throw new Error(`utxo: zecblock history of ${address} back to ${timestamp} needs more than ${maxPages} pages`)
+    const params = { limit: ZECBLOCK_PAGE_SIZE, page, ...(cursor ? { cursor } : {}) }
+    const res = await throttled(chain, () => httpGet(endpoints, { path: `/addresses/${address}`, params }))
+    const { transactions, pagination, txCount } = res?.data ?? {}
+    if (balance === undefined) {
+      balance = BigInt(parseBalanceResponse(res, { address, decimals }))
+      // the balance is live while the tx list is a snapshot: make sure both describe the same history
+      if (txCount !== pagination?.total) throw new Error(`utxo: zecblock balance and history of ${address} are out of sync`)
+    }
+    if (!Array.isArray(transactions) || typeof pagination?.hasNext !== 'boolean') throw new Error(`utxo: malformed zecblock history for ${address}`)
+    let done = !pagination.hasNext
+    for (const tx of transactions) {
+      const blockTime = Number(tx.blockTime)
+      if (!blockTime || !Number.isSafeInteger(tx.netChange)) throw new Error(`utxo: malformed zecblock tx ${tx.txid} for ${address}`)
+      if (blockTime > timestamp) balance -= BigInt(tx.netChange)
+      else if (blockTime <= timestamp - ZECBLOCK_TIME_MARGIN_SECONDS) done = true
+    }
+    seen += transactions.length
+    if (done) {
+      if (!pagination.hasNext && seen !== pagination.total) throw new Error(`utxo: incomplete zecblock history for ${address} (${seen} of ${pagination.total} txs)`)
+      if (balance < BigInt(0)) throw new Error(`utxo: inconsistent zecblock history for ${address}`)
+      return balance.toString()
+    }
+    cursor = pagination.nextCursor
+    if (!cursor) throw new Error(`utxo: malformed zecblock history for ${address} (no cursor for page ${page + 1})`)
+  }
 }
 
 // ---------------------------------------------------------------------------
