@@ -313,6 +313,8 @@ export function formError(e: any, errorParams: any = {}): Error {
       error._underlyingError = shortenString(e.toString())
   } catch (e) { }
   error._isCustomError = true;
+  const status = e?.response?.status ?? e?.status;
+  if (status !== undefined) error.status = status;
   error.message = shortenString(error.message, 2999)
   error.stack = ''
   return error as Error

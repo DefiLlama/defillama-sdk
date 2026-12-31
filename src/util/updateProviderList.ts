@@ -152,7 +152,12 @@ async function main() {
         debugLog(`Removing rpc ${j} from ${key}`)
       }
     })
-    i.rpc = Array.from(new Set(filterRPCs(i.rpc)));
+    let filtered = Array.from(new Set(filterRPCs(i.rpc)));
+    // Public thirdweb RPCs rate-limit aggressively (HTTP 429); keep them last as fallback rather than dropping them
+    // so chains whose remaining RPCs were not health-checked never lose their only working endpoint.
+    const nonThirdweb = filtered.filter((u: string) => !/rpc\.thirdweb\.com/i.test(u));
+    const thirdweb = filtered.filter((u: string) => /rpc\.thirdweb\.com/i.test(u));
+    i.rpc = nonThirdweb.concat(thirdweb);
   });
   Object.keys(providerList).forEach((i: any) => {
     if (!providerList[i].rpc.length) delete providerList[i]

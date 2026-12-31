@@ -1,6 +1,9 @@
 import axios from 'axios'
 import { JsonRpcProvider } from 'ethers'
-import { LlamaProvider } from './LlamaProvider'
+import { LlamaProvider, providers } from './LlamaProvider'
+import { getLogs } from './logs'
+import { isRpcPoolFailure } from '../abi/rpcCall'
+import { setProvider } from '../general'
 
 describe('LlamaProvider getLogs runner selection', () => {
   const originalSkipRpcCheck = process.env.SKIP_RPC_CHECK
@@ -11,6 +14,7 @@ describe('LlamaProvider getLogs runner selection', () => {
 
   afterEach(() => {
     jest.restoreAllMocks()
+    delete providers.ethereum
   })
 
   afterAll(() => {
@@ -222,5 +226,100 @@ describe('LlamaProvider getLogs runner selection', () => {
     expect(post).toHaveBeenCalledTimes(2)
     expect((post.mock.calls[0][1] as any).params[0]).toMatchObject({ fromBlock: '0x3e8', toBlock: '0x7d0' })
     expect((post.mock.calls[1][1] as any).params[0]).toMatchObject({ fromBlock: '0x3e8', toBlock: '0x7d0' })
+  })
+
+  test('tries every archival RPC before the regular ones, the verified ones first', async () => {
+    const entry = (url: string) => ({ url, provider: new JsonRpcProvider(url) })
+    const list = (name: string, count: number) => Array.from({ length: count }, (_, i) => entry(`https://${name}${i}.example`))
+    const provider = new LlamaProvider({
+      providers: list('regular', 5), archivalRPCs: list('archive', 2), chainId: 1, chainName: 'ethereum',
+    }, { cacheTimeout: 5_000, quorum: 1, eventQuorum: 1 })
+    provider.reserveArchivalRPCs = list('reserve', 2)
+    const post = jest.spyOn(axios, 'post').mockRejectedValue(new Error('missing trie node'))
+    const filter = { fromBlock: 1, toBlock: 2, address: '0x0000000000000000000000000000000000000000', topics: [] }
+
+    await expect(provider.getLogs(filter)).rejects.toMatchObject({ llamaRPCError: true })
+
+    const called = post.mock.calls.map(([url]) => url.slice('https://'.length, -'.example'.length))
+    expect(called.slice(0, 2)).toEqual(['archive0', 'archive1'])
+    expect(called.slice(2, 4).sort()).toEqual(['reserve0', 'reserve1'])
+    expect(called.slice(4).every(name => name.startsWith('regular'))).toBe(true)
+    expect(called).toHaveLength(7)
+  })
+
+  describe('order', () => {
+    const entry = (name: string) => ({ url: `https://${name}.example`, provider: new JsonRpcProvider(`https://${name}.example`) })
+    const filter = { fromBlock: 1, toBlock: 2, address: '0x0000000000000000000000000000000000000000', topics: [] }
+    const order = async (lists: { regular: string[], archive?: string[], reserveArchive?: string[], cooling?: string[] }) => {
+      const provider = new LlamaProvider({
+        providers: lists.regular.map(entry), archivalRPCs: (lists.archive ?? []).map(entry), chainId: 1, chainName: 'ethereum',
+      }, { cacheTimeout: 5_000, quorum: 1, eventQuorum: 1 })
+      provider.reserveArchivalRPCs = (lists.reserveArchive ?? []).map(entry)
+      for (const name of lists.cooling ?? []) provider.rpcCooldownUntil[`https://${name}.example`] = Date.now() + 60_000
+      const post = jest.spyOn(axios, 'post').mockReset().mockRejectedValue(new Error('missing trie node'))
+      await expect(provider.getLogs(filter)).rejects.toMatchObject({ llamaRPCError: true })
+      return post.mock.calls.map(([url]) => url.slice('https://'.length, -'.example'.length))
+    }
+
+    test('an unchecked archival RPC goes first when none is verified, unless it is failing', async () => {
+      expect(await order({ regular: ['a', 'b'], reserveArchive: ['x'] })).toEqual(['x', expect.any(String), expect.any(String)])
+      expect((await order({ regular: ['a', 'b'], reserveArchive: ['x'], cooling: ['x'] }))[0]).toBe('a')
+    })
+
+    test('an RPC that is both regular and archival keeps its archival place, and is tried once', async () => {
+      const called = await order({ regular: ['a', 'both', 'b'], archive: ['x'], reserveArchive: ['both'] })
+      expect(called.slice(0, 2)).toEqual(['x', 'both'])
+      expect(called).toHaveLength(4)
+    })
+
+    test('RPC_NO_PLAYING_AROUND keeps the configured order', async () => {
+      const before = process.env.RPC_NO_PLAYING_AROUND
+      process.env.RPC_NO_PLAYING_AROUND = 'true'
+      try {
+        const lists = { archive: ['x0', 'x1', 'x2'], reserveArchive: ['y0', 'y1'], regular: ['a', 'b'] } // 7 is the most it tries
+        for (let i = 0; i < 5; i++) expect(await order(lists)).toEqual([...lists.archive, ...lists.reserveArchive, ...lists.regular])
+      } finally {
+        if (before === undefined) delete process.env.RPC_NO_PLAYING_AROUND
+        else process.env.RPC_NO_PLAYING_AROUND = before
+      }
+    })
+  })
+
+  describe('every RPC gives the same error', () => {
+    const jsonRpc = (code: number, message: string) => async () => ({ data: { jsonrpc: '2.0', id: 1, error: { code, message } } })
+    const http = (status: number) => async () => { throw Object.assign(new Error('slow down'), { response: { status } }) }
+    const newProvider = () => new LlamaProvider({
+      providers: ['a', 'b'].map(name => ({ url: `https://${name}.example`, provider: new JsonRpcProvider(`https://${name}.example`) })),
+      archivalRPCs: [], chainId: 1, chainName: 'ethereum',
+    }, { cacheTimeout: 5_000, quorum: 1, eventQuorum: 1 })
+
+    test.each([
+      { name: 'JSON-RPC code 429', answer: jsonRpc(429, 'Your app has exceeded its capacity'), poolFailure: true },
+      { name: 'HTTP status 429', answer: http(429), poolFailure: true },
+      { name: 'a used up quota', answer: jsonRpc(-32005, 'daily request limit exceeded'), poolFailure: true },
+      { name: 'rate-limit in the message', answer: jsonRpc(-32005, 'rate-limit exceeded'), poolFailure: true },
+      { name: 'a revert that mentions a rate limit', answer: jsonRpc(3, 'execution reverted: rate limit exceeded'), poolFailure: false },
+      { name: 'an answer that is too large', answer: jsonRpc(-32000, 'response size exceeded'), poolFailure: false },
+    ])('$name counts as a pool failure: $poolFailure', async ({ answer, poolFailure }) => {
+      jest.spyOn(axios, 'post').mockImplementation(answer as any)
+      const error = await newProvider().call({ to: '0x0000000000000000000000000000000000000001', data: '0x01' }).catch(e => e)
+      expect(error.errors.length).toBeGreaterThan(0)
+      expect(isRpcPoolFailure(error)).toBe(poolFailure)
+    })
+
+    test.each([
+      { name: 'code 429', code: 429, message: 'Your app has exceeded its capacity' },
+      { name: 'a used up quota', code: -32005, message: 'Your quota exceeds the limit' },
+    ])('a batch of log targets is not split when every RPC answers with $name', async ({ code, message }) => {
+      const post = jest.spyOn(axios, 'post').mockImplementation(jsonRpc(code, message) as any)
+      setProvider('ethereum', newProvider() as any)
+      const targets = [1, 2, 3].map(i => `0x${String(i).repeat(40)}`)
+      await expect(getLogs({
+        chain: 'ethereum', targets, topics: [`0x${'a'.repeat(64)}`], fromBlock: 500, toBlock: 600, skipIndexer: true, skipCache: true, entireLog: true,
+      })).rejects.toThrow(message)
+      const addresses = post.mock.calls.map(([, body]: any) => body).filter(body => body.method === 'eth_getLogs').map(body => body.params[0].address)
+      expect(addresses).toHaveLength(2)
+      expect(addresses.every(Array.isArray)).toBe(true)
+    })
   })
 })

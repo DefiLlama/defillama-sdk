@@ -232,10 +232,12 @@ export async function multiCall(params: MulticallOptions): Promise<any> {
     return { output: [] }
   }
 
+  const defaultChunkSize = getDefaultChunkSize(chain)
   let chunkSize: number = params.chunkSize as number
+  const hasExplicitChunkSize = !!params.chunkSize && params.chunkSize < defaultChunkSize
   if (!params.chunkSize) {
     // Only a max of around 500 calls are supported by multicall, we have to split bigger batches
-    chunkSize = getDefaultChunkSize(chain)
+    chunkSize = defaultChunkSize
   }
 
   if (!params.target && !params.permitFailure) {
@@ -273,7 +275,7 @@ export async function multiCall(params: MulticallOptions): Promise<any> {
   const results = await runInPromisePool({
     items: chunkedCalls,
     concurrency: 10,
-    processor: (calls: any) => makeMultiCallBatch(abi, calls, chain as Chain, params.block, !!params.permitFailure),
+    processor: (calls: any) => makeMultiCallBatch(abi, calls, chain as Chain, params.block, !!params.permitFailure, !hasExplicitChunkSize),
   })
 
   const flatResults = results.flat() as any[]
@@ -308,7 +310,7 @@ export async function multiCall(params: MulticallOptions): Promise<any> {
 // if that fails too the rpc is down (or the call cannot be executed) and the error is thrown right away, otherwise
 // the batch was too heavy for the node (gas cap, cpu limit, timeout) and the rest is halved and retried, halves one
 // after the other. The legacy path splits a failed batch on its own, see multicall.ts
-async function makeMultiCallBatch(abi: any, calls: any[], chain: Chain, block: number | string | undefined, permitFailure: boolean): Promise<any[]> {
+async function makeMultiCallBatch(abi: any, calls: any[], chain: Chain, block: number | string | undefined, permitFailure: boolean, allowCoalesce = true): Promise<any[]> {
   if (permitFailure) {
     let hasInvalid = false
     for (let i = 0; i < calls.length; i++) {
@@ -331,7 +333,7 @@ async function makeMultiCallBatch(abi: any, calls: any[], chain: Chain, block: n
         }
       }
       if (validCalls.length) {
-        const validResults = await makeMultiCallBatch(abi, validCalls, chain, block, false)
+        const validResults = await makeMultiCallBatch(abi, validCalls, chain, block, false, allowCoalesce)
         for (let i = 0; i < validIndices.length; i++) out[validIndices[i]] = validResults[i]
       }
       return out
@@ -339,15 +341,16 @@ async function makeMultiCallBatch(abi: any, calls: any[], chain: Chain, block: n
   }
 
   try {
-    return await makeMultiCall(abi, calls, chain, block)
-  } catch (e) {
-    if (calls.length <= 1 || !isMulticallV3Supported(chain, block)) throw e
+    return await makeMultiCall(abi, calls, chain, block, { coalesce: allowCoalesce })
+  } catch (e: any) {
+    if (calls.length <= 1 || e?.isPoolFailure || !isMulticallV3Supported(chain, block)) throw e
     debugLog(`[chain: ${chain}] multicall batch of ${calls.length} failed, retrying it in smaller batches`)
-    const first = await makeMultiCall(abi, calls.slice(0, 1), chain, block)
+    // Disable coalescing on split retries so halves are never merged back together.
+    const first = await makeMultiCall(abi, calls.slice(0, 1), chain, block, { coalesce: false })
     const rest = calls.slice(1)
     const mid = Math.ceil(rest.length / 2)
-    const firstHalf = await makeMultiCallBatch(abi, rest.slice(0, mid), chain, block, false)
-    const secondHalf = mid < rest.length ? await makeMultiCallBatch(abi, rest.slice(mid), chain, block, false) : []
+    const firstHalf = await makeMultiCallBatch(abi, rest.slice(0, mid), chain, block, false, false)
+    const secondHalf = mid < rest.length ? await makeMultiCallBatch(abi, rest.slice(mid), chain, block, false, false) : []
     return [...first, ...firstHalf, ...secondHalf]
   }
 }

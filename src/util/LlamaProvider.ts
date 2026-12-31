@@ -9,7 +9,31 @@ import { CUSTOM_MULTICALL_ADDRESSES, DEPLOYMENT_BLOCK, MULTICALL_V3_ADDRESS } fr
 import { tronToEvmAddress } from "./common";
 
 const RPC_FAILURE_COOLDOWN_MS = 30_000;
+const RPC_RATE_LIMIT_COOLDOWN_MS = 120_000;
+const RPC_MAX_COOLDOWN_MS = 300_000;
+const HEALTH_CHECK_FAST_QUORUM = 3;
+const HEALTH_CHECK_GRACE_MS = 1_500;
+const HEALTH_CHECK_SAMPLE_REGULAR = 5;
+const HEALTH_CHECK_SAMPLE_ARCHIVAL = 2;
 const REVERT_PATTERN = /revert|invalid opcode|invalid jump|stack underflow|stack overflow|bad instruction/i;
+const RATE_LIMIT_PATTERN = /\b429\b|rate[- ]?limit|too many requests|throttl|quota|compute units|(?:daily|monthly|request) (?:request )?limit/i
+// keyless public thirdweb endpoints only (the url ends at the host): `<id>.rpc.thirdweb.com/<clientId>` is somebody's own
+// keyed endpoint set through <CHAIN>_RPC and keeps the position it was given
+const DEPRIORITIZED_RPC_PATTERN = /rpc\.thirdweb\.com\/?$/i;
+
+// alchemy sends its rate limit as a JSON-RPC error with code 429
+function isRateLimitError(e: any): boolean {
+  return e?.response?.status === 429 || e?.code === 429 || RATE_LIMIT_PATTERN.test(String(e?.message ?? e))
+}
+
+function getCooldownMs(e: any): number {
+  if (!isRateLimitError(e)) return RPC_FAILURE_COOLDOWN_MS
+  const retryAfter = Number(e?.response?.headers?.['retry-after'])
+  if (Number.isFinite(retryAfter) && retryAfter > 0) {
+    return Math.min(RPC_MAX_COOLDOWN_MS, Math.max(RPC_FAILURE_COOLDOWN_MS, Math.ceil(retryAfter * 1000)))
+  }
+  return RPC_RATE_LIMIT_COOLDOWN_MS
+}
 
 let buildProviders: any = undefined
 if (process.env['TEST_MODE']) {
@@ -54,11 +78,14 @@ export class LlamaProvider extends FallbackProvider {
   isCustomLlamaProvider = true
   rpcs: ProviderWithURL[];
   archivalRPCs: ProviderWithURL[];
+  reserveRpcs: ProviderWithURL[] = [];
+  reserveArchivalRPCs: ProviderWithURL[] = [];
   _isReady: Promise<void>
   chainName: string
   chainId: number
   blockTagChecks: Record<string, BlockTagCheck> = {} // by rpc url, see _ignoresBlockTag
   rpcCooldownUntil: Record<string, number> = {} // deprioritize recently failing/429'd rpcs when order is randomized
+  inflightActions: Map<string, Promise<any>> = new Map() // dedupe identical concurrent read-only rpc calls
 
   constructor({
     providers, chainId, chainName, archivalRPCs,
@@ -79,6 +106,8 @@ export class LlamaProvider extends FallbackProvider {
   _removeProvider(rpc: string) {
     this.rpcs = this.rpcs.filter(i => i.url !== rpc)
     this.archivalRPCs = this.archivalRPCs.filter(i => i.url !== rpc)
+    this.reserveRpcs = this.reserveRpcs.filter(i => i.url !== rpc)
+    this.reserveArchivalRPCs = this.reserveArchivalRPCs.filter(i => i.url !== rpc)
   }
 
   async _ready() {
@@ -88,6 +117,32 @@ export class LlamaProvider extends FallbackProvider {
     const outOfSyncLimit = 1000
     const _this = this
     const currentBlocks = {} as Record<string, number>
+
+    // On chains with 10-25 public RPCs, pinging every single endpoint on every worker/Lambda cold start
+    // burns millions of eth_blockNumber calls/day. Sample primary + up to 3 regular (preferring non-thirdweb)
+    // and up to 2 archival RPCs; keep the rest in reserve as fallback if sampled RPCs fail.
+    const explicitOrder = getEnvValue('RPC_NO_PLAYING_AROUND') === 'true'
+    const sampleList = (list: ProviderWithURL[], limit: number): { sampled: ProviderWithURL[], reserve: ProviderWithURL[] } => {
+      if (list.length <= limit) return { sampled: [...list], reserve: [] }
+      const primary = list[0]
+      const rest = list.slice(1)
+      if (!explicitOrder) {
+        const nonDep = shuffleInPlace(rest.filter(p => !DEPRIORITIZED_RPC_PATTERN.test(p.url)))
+        const dep = shuffleInPlace(rest.filter(p => DEPRIORITIZED_RPC_PATTERN.test(p.url)))
+        const ordered = nonDep.concat(dep)
+        return { sampled: [primary, ...ordered.slice(0, limit - 1)], reserve: ordered.slice(limit - 1) }
+      }
+      return { sampled: list.slice(0, limit), reserve: list.slice(limit) }
+    }
+
+    const regSplit = sampleList(this.rpcs, HEALTH_CHECK_SAMPLE_REGULAR)
+    const archSplit = sampleList(this.archivalRPCs, HEALTH_CHECK_SAMPLE_ARCHIVAL)
+    const configuredRPCs = [...this.rpcs]
+    this.rpcs = regSplit.sampled
+    this.reserveRpcs = regSplit.reserve
+    this.archivalRPCs = archSplit.sampled
+    this.reserveArchivalRPCs = archSplit.reserve
+
     const seenUrls = new Set<string>()
     const toCheck: ProviderWithURL[] = []
     for (const p of [...this.rpcs, ...this.archivalRPCs]) {
@@ -95,25 +150,73 @@ export class LlamaProvider extends FallbackProvider {
       seenUrls.add(p.url)
       toCheck.push(p)
     }
-    const configuredRPCs = this.rpcs
-    await Promise.all(toCheck.map(checkRPCWorks))
+    const primaryRegularUrl = this.rpcs[0]?.url
+    const primaryArchivalUrl = this.archivalRPCs[0]?.url
+    const regularOrder = new Map<string, number>(this.rpcs.map((p, idx) => [p.url, idx]))
+    const archivalOrder = new Map<string, number>(this.archivalRPCs.map((p, idx) => [p.url, idx]))
+    const byUrl = new Map<string, ProviderWithURL>(toCheck.map(p => [p.url, p]))
+    const pendingUrls = new Set<string>(toCheck.map(p => p.url))
+    const quorumTarget = Math.min(HEALTH_CHECK_FAST_QUORUM, toCheck.length)
+    let readyResolved = false
+    let regularAnswered = 0
+    let medianBlockValue: number | undefined
+    let graceTimer: ReturnType<typeof setTimeout> | undefined
+    let resolveEarly!: () => void
+    const earlyReady = new Promise<void>(resolve => { resolveEarly = resolve })
+
+    const insertInOrder = (list: ProviderWithURL[], entry: ProviderWithURL, orderMap: Map<string, number>) => {
+      if (list.some(p => p.url === entry.url)) return
+      const targetOrder = orderMap.get(entry.url) ?? Number.MAX_SAFE_INTEGER
+      const insertAt = list.findIndex(p => (orderMap.get(p.url) ?? Number.MAX_SAFE_INTEGER) > targetOrder)
+      if (insertAt === -1) list.push(entry)
+      else list.splice(insertAt, 0, entry)
+    }
+
+    const maybeTriggerGrace = () => {
+      if (readyResolved || graceTimer || Object.keys(currentBlocks).length < quorumTarget || pendingUrls.size === 0) return
+      // Never exit early before at least one regular RPC has answered, or this.rpcs would be emptied and fall back to unchecked reserves.
+      if (regularOrder.size > 0 && regularAnswered === 0) return
+      graceTimer = setTimeout(() => {
+        graceTimer = undefined
+        if (!readyResolved) resolveEarly()
+      }, HEALTH_CHECK_GRACE_MS)
+      if (typeof (graceTimer as any).unref === 'function') (graceTimer as any).unref()
+    }
+
+    const allDone = Promise.all(toCheck.map(checkRPCWorks)).then(() => {
+      if (graceTimer) { clearTimeout(graceTimer); graceTimer = undefined }
+      resolveEarly()
+    })
+
+    await Promise.race([allDone, earlyReady])
+    readyResolved = true
+    if (graceTimer) { clearTimeout(graceTimer); graceTimer = undefined }
+
+    // Exclude stragglers still pending on an early quorum exit; they are re-added in original order below if they finish in sync.
+    if (pendingUrls.size > 0) {
+      this.rpcs = this.rpcs.filter(p => !pendingUrls.has(p.url))
+      this.archivalRPCs = this.archivalRPCs.filter(p => !pendingUrls.has(p.url))
+    }
 
     // The check runs once and its result is kept for as long as the provider lives. When every regular rpc missed it (a short
     // outage, a rate limit, or a slow answer against the 8s health check timeout), each call on the chain failed with
     // "No RPCs available" for the rest of the run, although the same rpcs answered moments later: chains with one or two public
-    // rpcs (bitkub, dexalot) lost 10-50% of their hourly runs this way. An empty pool says nothing about which rpc is better,
-    // so the configured list is kept and each request goes through the usual failover and retries.
-    if (!this.rpcs.length) this.rpcs = configuredRPCs
+    // rpcs (bitkub, dexalot) lost 10-50% of their hourly runs this way. Restore the full configured list (keeping primary first)
+    // instead of discarding the sampled set.
+    if (!this.rpcs.length) {
+      this.rpcs = configuredRPCs
+      this.reserveRpcs = []
+    }
 
     // we are doing this because I noticed that one of the rpcs can go rouge and return very high block number
     const blockValues = Object.values(currentBlocks)
     if (!blockValues.length) return
-    const medianBlockValue = getMedianBlockValue(blockValues)
+    medianBlockValue = getMedianBlockValue(blockValues)
     const now = Date.now()
 
     Object.entries(currentBlocks).forEach(([url, block]) => {
-      if (medianBlockValue - block > outOfSyncLimit) {
-        debugLog(`RPC ${url} is out of sync by ${medianBlockValue - block} blocks`)
+      if (medianBlockValue! - block > outOfSyncLimit) {
+        debugLog(`RPC ${url} is out of sync by ${medianBlockValue! - block} blocks`)
         _this._removeProvider(url)
       } else {
         // seed head height so _ignoresBlockTag can skip an extra eth_blockNumber call
@@ -124,10 +227,32 @@ export class LlamaProvider extends FallbackProvider {
     })
 
     async function checkRPCWorks({ url }: ProviderWithURL) {
+      const retries = (toCheck.length <= 2 || url === primaryRegularUrl || url === primaryArchivalUrl) ? 1 : 0
       try {
-        const block = await httpRPC.getBlockNumber(url, { retries: 1, timeoutEnvKey: 'LLAMA_PROVIDER_RPC_HEALTH_CHECK_TIMEOUT', defaultTimeout: '8000' })
+        const block = await httpRPC.getBlockNumber(url, { retries, timeoutEnvKey: 'LLAMA_PROVIDER_RPC_HEALTH_CHECK_TIMEOUT', defaultTimeout: '8000' })
+        pendingUrls.delete(url)
         currentBlocks[url] = block
+        if (regularOrder.has(url)) regularAnswered++
+        if (readyResolved) {
+          // Straggler finished after early quorum: only admit if in sync with the established median,
+          // restoring its original slot so the primary RPC stays at index 0.
+          if (medianBlockValue !== undefined && medianBlockValue - block > outOfSyncLimit) {
+            debugLog(`RPC ${url} is out of sync by ${medianBlockValue - block} blocks`)
+            return
+          }
+          const entry = byUrl.get(url)
+          if (entry) {
+            if (regularOrder.has(url)) insertInOrder(_this.rpcs, entry, regularOrder)
+            if (archivalOrder.has(url)) insertInOrder(_this.archivalRPCs, entry, archivalOrder)
+          }
+          const check = _this.blockTagChecks[url] ??= { failures: 0 }
+          check.head = block
+          check.headAt = Date.now()
+          return
+        }
+        maybeTriggerGrace()
       } catch (e) {
+        pendingUrls.delete(url)
         if (ENV_CONSTANTS.LOG_LLAMA_PROVIDER_CALLS)
           debugLog(`${_this.chainName} skipping RPC ${url} is not working, error: ${(e as any).message}`)
         _this._removeProvider(url)
@@ -188,43 +313,112 @@ export class LlamaProvider extends FallbackProvider {
   }
 
   async _performAction(method: string, params: any, attempts = 7): Promise<any> {
+    const canDedupe = method === 'call' || method === 'getBlock' || method === 'getBalance'
+    if (canDedupe) {
+      let inflightKey: string | undefined
+      try {
+        inflightKey = `${method}:${JSON.stringify(params, (_k, v) => typeof v === 'bigint' ? v.toString() : v)}`
+      } catch {
+        return this._performActionUncached(method, params, attempts)
+      }
+      const existing = this.inflightActions.get(inflightKey)
+      if (existing) {
+        const res = await existing
+        return method === 'getBlock' && res && typeof res === 'object' ? { ...res } : res
+      }
+      const pending = this._performActionUncached(method, params, attempts)
+        .finally(() => {
+          if (this.inflightActions.get(inflightKey!) === pending) this.inflightActions.delete(inflightKey!)
+        })
+      this.inflightActions.set(inflightKey, pending)
+      const res = await pending
+      return method === 'getBlock' && res && typeof res === 'object' ? { ...res } : res
+    }
+    return this._performActionUncached(method, params, attempts)
+  }
+
+  async _performActionUncached(method: string, params: any, attempts = 7): Promise<any> {
     if (!rpcRequestCounter[this.chainName]) rpcRequestCounter[this.chainName] = 0
     rpcRequestCounter[this.chainName]++
     await this._isReady
-    let runners = [...this.rpcs]
+    let verifiedRunners = [...this.rpcs]
+    const explicitOrder = getEnvValue('RPC_NO_PLAYING_AROUND') === 'true'
+    const spreadLoad = (list: ProviderWithURL[]) => explicitOrder ? list : shuffleInPlace(list)
+    const isCooling = (r: ProviderWithURL) => !explicitOrder && (this.rpcCooldownUntil[r.url] ?? 0) > Date.now()
+    let reserveTail: ProviderWithURL[] = []
+    let archivalTail: ProviderWithURL[] = []
     if (method === 'getLogs') {
-      // archival RPCs first, then the remaining regular RPCs, each URL once
+      // Old logs are often only on archival RPCs, so even unchecked archival ones go before the regular RPCs.
       const seen = new Set<string>()
-      runners = [...this.archivalRPCs, ...this.rpcs].filter(i => {
-        if (i.url.includes('llamarpc.com') || seen.has(i.url)) return false
-        seen.add(i.url)
-        return true
-      })
+      const addUnique = (src: ProviderWithURL[], dst: ProviderWithURL[]) => {
+        for (const i of src) {
+          if (i.url.includes('llamarpc.com') || seen.has(i.url)) continue
+          seen.add(i.url)
+          dst.push(i)
+        }
+      }
+      const archival: ProviderWithURL[] = []
+      const regular: ProviderWithURL[] = []
+      const reserveArchival: ProviderWithURL[] = []
+      addUnique(this.archivalRPCs, archival)
+      addUnique(this.reserveArchivalRPCs, reserveArchival)
+      addUnique(this.rpcs, regular)
+      addUnique(this.reserveRpcs, reserveTail)
+      // the first slot ignores cooldowns, so an unchecked RPC only gets it while it is not failing
+      const readyReserve = reserveArchival.findIndex(r => !isCooling(r))
+      const primary = archival.shift() ?? reserveArchival.splice(readyReserve, readyReserve === -1 ? 0 : 1)[0] ?? regular.shift() ?? reserveArchival.shift()
+      verifiedRunners = primary ? [primary, ...regular] : []
+      archivalTail = spreadLoad(archival).concat(spreadLoad(reserveArchival))
+    } else if (this.reserveRpcs.length) {
+      // Never mix unchecked reserve RPCs into normal healthy shuffling; keep them strictly as last-resort failover.
+      const seen = new Set(verifiedRunners.map(r => r.url))
+      for (const r of this.reserveRpcs) {
+        if (!seen.has(r.url)) {
+          seen.add(r.url)
+          reserveTail.push(r)
+        }
+      }
     }
-    if (!runners.length) throw new Error('No RPCs available for ' + this.chainName)
-    let primaryRunner = runners[0]
+    if (!verifiedRunners.length && reserveTail.length) {
+      verifiedRunners = reserveTail
+      reserveTail = []
+    }
+    if (!verifiedRunners.length) throw new Error('No RPCs available for ' + this.chainName)
+    let primaryRunner = verifiedRunners[0]
     let errors = []
     const isArchivalRequest = ['call', 'getBalance'].includes(method) && params[1] !== 'latest'
     const isLlamaRPC = primaryRunner.url.includes('llama')
-    const explicitOrder = getEnvValue('RPC_NO_PLAYING_AROUND') === 'true'
     let noPlayingAround = explicitOrder || isLlamaRPC || method === 'getLogs' || isArchivalRequest
 
-    const tail = shuffleInPlace(runners.slice(1))
-    if (!explicitOrder && tail.length > 1) {
-      const now = Date.now()
+    const tail = archivalTail.concat(spreadLoad(verifiedRunners.slice(1)))
+    let healthyTailCount = tail.length
+    let runners: ProviderWithURL[]
+    if (!explicitOrder && tail.length > 0) {
       const healthy: ProviderWithURL[] = []
+      const deprioritized: ProviderWithURL[] = []
       const cooling: ProviderWithURL[] = []
       for (const r of tail) {
-        if ((this.rpcCooldownUntil[r.url] ?? 0) > now) cooling.push(r)
+        if (isCooling(r)) cooling.push(r)
+        else if (DEPRIORITIZED_RPC_PATTERN.test(r.url)) deprioritized.push(r)
         else healthy.push(r)
       }
-      runners = healthy.concat(cooling)
+      healthyTailCount = healthy.length
+      runners = healthy.concat(deprioritized, cooling)
     } else {
       runners = tail
     }
+    // Append unchecked reserves strictly after verified RPCs (and never counted in healthyTailCount).
+    if (reserveTail.length) {
+      runners = runners.concat(spreadLoad(reserveTail))
+    }
 
-    if (noPlayingAround) {
-      // if primary runner is llama.fi or alchemy, then try it first
+    const primaryDeprioritized = !explicitOrder && DEPRIORITIZED_RPC_PATTERN.test(primaryRunner.url)
+    if (primaryDeprioritized && healthyTailCount > 0) {
+      // Keep rate-limited public thirdweb endpoints behind healthy RPCs even when listed first.
+      runners.splice(healthyTailCount, 0, primaryRunner)
+    } else if (noPlayingAround || healthyTailCount === 0) {
+      // if primary runner is llama.fi or alchemy, try it first. Same when no healthy verified rpc is left to go ahead of it:
+      // what follows is deprioritized, cooling down or an unchecked reserve, and none of those may be tried before the primary
       runners.unshift(primaryRunner)
     } else {
       // add it as second runner
@@ -261,20 +455,23 @@ export class LlamaProvider extends FallbackProvider {
       }
       try {
         recordMethod(method, this.chainName) // per attempt: call stats count requests, not successes
-        const result = await (httpRPC as any)[method](runner.url, params)
+        const result = await (httpRPC as any)[method](runner.url, [...params])
         if (this.rpcCooldownUntil[runner.url]) delete this.rpcCooldownUntil[runner.url]
         return result
       } catch (e: any) {
         // rpcPost throws the `error` object of the JSON-RPC response as is, everything else (transport, timeout,
         // malformed body) is an Error instance. Used to tell a contract revert from an rpc failure, see isContractRevert
         const jsonRpcError = !!e && !(e instanceof Error)
-        errors.push({ host: runner.url, error: (e?.message ?? e), jsonRpcError, ...getErrorDetail(e, jsonRpcError) })
+        const isRevert = jsonRpcError && REVERT_PATTERN.test(String(e?.message ?? e))
+        // a contract can revert with "rate limit exceeded" too, that says nothing about the rpc
+        const rateLimited = !isRevert && isRateLimitError(e)
+        errors.push({ host: runner.url, error: (e?.message ?? e), jsonRpcError, ...(rateLimited && { rateLimited }), ...getErrorDetail(e, jsonRpcError) })
         // Require two independent RPCs to confirm an EVM revert before failing fast: a single lagging/broken node can revert on valid state
-        if (method === 'call' && jsonRpcError && REVERT_PATTERN.test(String(e?.message ?? e))) {
+        if (method === 'call' && isRevert) {
           if (++revertCount >= 2) break
         }
-        if (!jsonRpcError) {
-          this.rpcCooldownUntil[runner.url] = Date.now() + RPC_FAILURE_COOLDOWN_MS
+        if (!jsonRpcError || rateLimited) {
+          this.rpcCooldownUntil[runner.url] = Date.now() + getCooldownMs(e)
         }
       }
     }

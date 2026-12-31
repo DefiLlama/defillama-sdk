@@ -147,7 +147,28 @@ function isEmptyOutput(output: any) {
   return typeof output === 'string' && output.toLowerCase() === NULL_ADDRESS
 }
 
-export const rpcCallCacheStats = { hits: 0, misses: 0, writes: 0, errors: 0 }
+export const rpcCallCacheStats = { hits: 0, l1Hits: 0, misses: 0, writes: 0, errors: 0 }
+
+const L1_MAX_ENTRIES = 50_000
+const localImmutableCache = new Map<string, any>()
+
+function l1Get(key: string): any {
+  if (!localImmutableCache.has(key)) return undefined
+  const val = localImmutableCache.get(key)
+  // Refresh LRU recency
+  localImmutableCache.delete(key)
+  localImmutableCache.set(key, val)
+  return val
+}
+
+function l1Set(key: string, value: any) {
+  if (localImmutableCache.has(key)) localImmutableCache.delete(key)
+  else if (localImmutableCache.size >= L1_MAX_ENTRIES) {
+    const oldest = localImmutableCache.keys().next().value
+    if (oldest !== undefined) localImmutableCache.delete(oldest)
+  }
+  localImmutableCache.set(key, value)
+}
 
 let client: any
 let connecting: Promise<any> | undefined
@@ -157,8 +178,12 @@ function getRedisUrl() {
   return getEnvValue('RPC_CALL_CACHE_REDIS')
 }
 
+export function isRpcCallCacheInMemoryEnabled(): boolean {
+  return getBoolEnvValue('RPC_CALL_CACHE_IN_MEMORY')
+}
+
 export function isRpcCallCacheEnabled(): boolean {
-  return !!getRedisUrl()
+  return !!getRedisUrl() || isRpcCallCacheInMemoryEnabled()
 }
 
 // opt in, RPC_CALL_CACHE_EMPTY=true: also cache empty string / null address results.
@@ -182,7 +207,7 @@ export function isRpcCallCacheAddressEnabled(): boolean {
 // false if nothing is read or written for this rule and kind of call
 export function isRpcCallCacheRuleActive(rule: RpcCallCacheRule, options: RpcCallCacheOptions): boolean {
   if (rule.blockIndependent) return true
-  return options.isRecent && isRpcCallCacheAddressEnabled()
+  return options.isRecent && isRpcCallCacheAddressEnabled() && !!getRedisUrl() // the in-memory cache has no ttl, it only holds immutable values
 }
 
 function onRedisError(error: any) {
@@ -192,7 +217,7 @@ function onRedisError(error: any) {
 }
 
 async function getClient(): Promise<any> {
-  if (!isRpcCallCacheEnabled()) return undefined
+  if (!getRedisUrl()) return undefined
   if (Date.now() < disabledUntil) return undefined
   if (client?.isReady) return client
   if (!connecting) connecting = connect().finally(() => { connecting = undefined })
@@ -271,37 +296,70 @@ export async function readRpcCallCache(chain: string, rule: RpcCallCacheRule, ca
   const entries: (RpcCallCacheEntry | undefined)[] = new Array(calls.length).fill(undefined)
   if (!calls.length) return entries
   if (!isRpcCallCacheRuleActive(rule, options)) return entries
-  const redis = await getClient()
-  if (!redis) return entries
 
-  try {
-    const emptyEnabled = isRpcCallCacheEmptyEnabled()
-    const errorEnabled = isRpcCallCacheErrorEnabled()
-    const keys = calls.map(call => getRpcCallCacheKey(chain, rule, call))
-    await runCommands(redis, async () => {
-      if (keys.length <= REDIS_CHUNK_SIZE) {
-        const replies = await redis.mGet(keys)
-        replies.forEach((reply: any, j: number) => {
-          entries[j] = parseEntry(reply, options.isRecent, emptyEnabled, errorEnabled)
-        })
-        return
+  const keys = calls.map(call => getRpcCallCacheKey(chain, rule, call))
+  const useL1 = rule.blockIndependent && isRpcCallCacheInMemoryEnabled()
+  const missIndices: number[] = []
+  const missKeys: string[] = []
+  let l1HitCount = 0
+
+  if (useL1) {
+    for (let i = 0; i < keys.length; i++) {
+      const cached = l1Get(keys[i])
+      if (cached !== undefined) {
+        entries[i] = { output: cached }
+        l1HitCount++
+      } else {
+        missIndices.push(i)
+        missKeys.push(keys[i])
       }
-      const chunkPromises: Promise<void>[] = []
-      for (let i = 0; i < keys.length; i += REDIS_CHUNK_SIZE) {
-        const offset = i
-        chunkPromises.push(
-          redis.mGet(keys.slice(offset, offset + REDIS_CHUNK_SIZE)).then((replies: any[]) => {
+    }
+  } else {
+    for (let i = 0; i < keys.length; i++) {
+      missIndices.push(i)
+      missKeys.push(keys[i])
+    }
+  }
+
+  if (l1HitCount > 0) rpcCallCacheStats.l1Hits += l1HitCount
+
+  if (missKeys.length) {
+    const redis = await getClient()
+    if (!redis && !useL1) return entries
+    if (redis) {
+      try {
+        const emptyEnabled = isRpcCallCacheEmptyEnabled()
+        const errorEnabled = isRpcCallCacheErrorEnabled()
+        await runCommands(redis, async () => {
+          const applyReplies = (replies: any[], offset: number) => {
             replies.forEach((reply: any, j: number) => {
-              entries[offset + j] = parseEntry(reply, options.isRecent, emptyEnabled, errorEnabled)
+              const parsed = parseEntry(reply, options.isRecent, emptyEnabled, errorEnabled)
+              const idx = missIndices[offset + j]
+              entries[idx] = parsed
+              if (useL1 && parsed && 'output' in parsed && !isEmptyOutput(parsed.output)) {
+                l1Set(keys[idx], parsed.output)
+              }
             })
-          })
-        )
+          }
+          if (missKeys.length <= REDIS_CHUNK_SIZE) {
+            applyReplies(await redis.mGet(missKeys), 0)
+            return
+          }
+          const chunkPromises: Promise<void>[] = []
+          for (let i = 0; i < missKeys.length; i += REDIS_CHUNK_SIZE) {
+            const offset = i
+            chunkPromises.push(
+              redis.mGet(missKeys.slice(offset, offset + REDIS_CHUNK_SIZE)).then((replies: any[]) => applyReplies(replies, offset))
+            )
+          }
+          await Promise.all(chunkPromises)
+        })
+      } catch (error) {
+        onRedisError(error)
+        for (const idx of missIndices) entries[idx] = undefined
+        if (!useL1) return entries
       }
-      await Promise.all(chunkPromises)
-    })
-  } catch (error) {
-    onRedisError(error)
-    return new Array(calls.length).fill(undefined)
+    }
   }
 
   const hits = entries.filter(isRpcCallCacheHit).length
@@ -338,7 +396,16 @@ function getWrite(rule: RpcCallCacheRule, entry: RpcCallCacheWrite, isRecent: bo
 // stores call results and contract level failures (never rpc failures, the caller must not pass those). Never throws
 export async function writeRpcCallCache(chain: string, rule: RpcCallCacheRule, entries: RpcCallCacheWrite[], options: RpcCallCacheOptions): Promise<void> {
   if (!entries.length) return;
-  if (!isRpcCallCacheRuleActive(rule, options)) return;
+  if (!isRpcCallCacheEnabled() || !isRpcCallCacheRuleActive(rule, options)) return;
+
+  if (rule.blockIndependent && isRpcCallCacheInMemoryEnabled()) {
+    for (const entry of entries) {
+      if ('output' in entry && entry.output !== null && entry.output !== undefined && !isEmptyOutput(entry.output)) {
+        l1Set(getRpcCallCacheKey(chain, rule, entry), entry.output)
+      }
+    }
+  }
+
   const redis = await getClient()
   if (!redis) return;
 
@@ -381,5 +448,6 @@ export async function writeRpcCallCache(chain: string, rule: RpcCallCacheRule, e
 export async function closeRpcCallCache() {
   if (connecting) await connecting
   destroyClient()
+  localImmutableCache.clear()
   disabledUntil = 0
 }

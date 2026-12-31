@@ -746,44 +746,77 @@ export async function getLogs(options: IndexerGetLogsOptions): Promise<any[]> {
     }
   };
 
-  for (const chunk of addressChunks) {
-    if (Array.isArray(chunk) && chunk.length === 0) throw new Error("Address chunk cannot be empty");
-
-    const getTopicQueryPages = async function* (topicQuery: TopicQuery, offset: number, fetchAll: boolean) {
-      const params = {
-        addresses: hasAddressFilter ? chunk?.join(",") : undefined,
-        chainId, from_block: fromBlock, to_block: toBlock,
-        ...topicQuery, noTarget,
-      };
-      const matchesTopics = getTopicMatcher(topicQuery);
-      for await (const rows of getIndexerPages(indexerVersion, "/logs", "logs", params, limit, offset, fetchAll, getLogCursor)) {
-        yield rows.filter((l: any) => {
-          const isWhitelisted = !addressSet.size || addressSet.has((l.source ?? l.address)?.toLowerCase?.());
-          return !!isWhitelisted && matchesTopics(l);
-        });
-      }
+  const getChunkTopicQueryPages = async function* (chunk: string[] | undefined, topicQuery: TopicQuery, offset: number, fetchAll: boolean) {
+    const params = {
+      addresses: hasAddressFilter ? chunk?.join(",") : undefined,
+      chainId, from_block: fromBlock, to_block: toBlock,
+      ...topicQuery, noTarget,
     };
-
-    if (topicQueries.length === 1) {
-      for await (const rows of getTopicQueryPages(topicQueries[0], initialOffset, all)) await processLogs(rows);
-      continue;
+    const matchesTopics = getTopicMatcher(topicQuery);
+    for await (const rows of getIndexerPages(indexerVersion, "/logs", "logs", params, limit, offset, fetchAll, getLogCursor)) {
+      yield rows.filter((l: any) => {
+        const isWhitelisted = !addressSet.size || addressSet.has((l.source ?? l.address)?.toLowerCase?.());
+        return !!isWhitelisted && matchesTopics(l);
+      });
     }
+  };
 
-    // OR'd topic queries are fetched in parallel and merged into block order before offset/limit
-    // apply, so each query needs at most offset + limit rows; the merged rows are then decoded
-    // and processed in page-sized batches
+  const fetchChunkRows = async (chunk: string[] | undefined, isAborted: () => boolean): Promise<any[][]> => {
+    if (Array.isArray(chunk) && chunk.length === 0) throw new Error("Address chunk cannot be empty");
+    if (isAborted()) return [];
+    if (topicQueries.length === 1) {
+      const pages: any[][] = [];
+      for await (const rows of getChunkTopicQueryPages(chunk, topicQueries[0], initialOffset, all)) {
+        if (isAborted()) return [];
+        if (rows.length) pages.push(rows);
+      }
+      return pages;
+    }
     const maxRows = all ? Infinity : initialOffset + limit;
     const limitTopicQuery = pLimit(TOPIC_QUERY_CONCURRENCY);
     const rowsByQuery = await Promise.all(topicQueries.map((topicQuery) => limitTopicQuery(async () => {
       const queryRows: any[] = [];
-      for await (const rows of getTopicQueryPages(topicQuery, 0, true)) {
+      for await (const rows of getChunkTopicQueryPages(chunk, topicQuery, 0, true)) {
+        if (isAborted()) return [];
         safePush(queryRows, rows);
         if (queryRows.length >= maxRows) break;
       }
       return queryRows;
     })));
+    if (isAborted()) return [];
     const merged = rowsByQuery.flat().sort(compareLogRows).slice(initialOffset, maxRows);
-    for (const rows of sliceIntoChunks(merged, Math.max(limit, 1))) await processLogs(rows);
+    return sliceIntoChunks(merged, Math.max(limit, 1));
+  };
+
+  if (addressChunks.length === 1 || processor) {
+    // Keep page-at-a-time streaming whenever a processor callback is provided (bounded memory).
+    for (const chunk of addressChunks) {
+      if (Array.isArray(chunk) && chunk.length === 0) throw new Error("Address chunk cannot be empty");
+      if (topicQueries.length === 1) {
+        for await (const rows of getChunkTopicQueryPages(chunk, topicQueries[0], initialOffset, all)) await processLogs(rows);
+      } else {
+        for (const rows of await fetchChunkRows(chunk, () => false)) await processLogs(rows);
+      }
+    }
+  } else {
+    // Fetch multi-chunk address lists in bounded parallel windows (capped tighter when fanning out topic queries)
+    // and cancel sibling pagination immediately if any chunk in the window rejects.
+    const chunkConcurrency = topicQueries.length > 1 ? 2 : 3;
+    for (let i = 0; i < addressChunks.length; i += chunkConcurrency) {
+      const windowChunks = addressChunks.slice(i, i + chunkConcurrency);
+      let aborted = false;
+      const windowPages = await Promise.all(
+        windowChunks.map((chunk) =>
+          fetchChunkRows(chunk, () => aborted).catch((e) => {
+            aborted = true;
+            throw e;
+          })
+        )
+      );
+      for (const pages of windowPages) {
+        for (const rows of pages) await processLogs(rows);
+      }
+    }
   }
 
   if (debugMode) {

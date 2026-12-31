@@ -34,7 +34,7 @@ function getChainLimiter(chain: string, providerUrl: string) {
 }
 
 type GetLogsOptions = {
-  target?: Address;
+  target?: Address | Address[];
   topic: string;
   keys: string[]; // This is just used to select only part of the logs
   fromBlock: number;
@@ -53,7 +53,7 @@ export async function getLogs(options: GetLogsOptions): Promise<{ output: EventL
     options.provider = getProvider(options.chain!, true);
     provider = options.provider
     try {
-      const res = await getLimiter()(() => _getLogs(options));
+      const res = await _getLogs(options, getLimiter());
       return res
     } catch (e) {
       options.provider = getProvider(options.chain!, false)
@@ -62,11 +62,11 @@ export async function getLogs(options: GetLogsOptions): Promise<{ output: EventL
       if (ENV_CONSTANTS.GET_LOGS_DEBUG)
         debugLog(`Error fetching logs for chain ${options.chain} ${formError(e, { chain: options.chain, target: options.target, })}, retrying...`)
 
-      return getLimiter()(() => _getLogs(options));
+      return _getLogs(options, getLimiter());
     }
   }
 
-  return getLimiter()(() => _getLogs(options));
+  return _getLogs(options, getLimiter());
 }
 
 const MAX_SUB_QUERIES = 2000;
@@ -86,7 +86,9 @@ function narrowBlockSpan(attemptedSpan: number, e: any): number | undefined {
 }
 
 // SMALL INCOMPATIBILITY: On the old API we don't return ids but we should
-async function _getLogs(params: GetLogsOptions): Promise<{ output: EventLog[] }> {
+const PARALLEL_LOG_CHUNK_MAX = 4;
+
+async function _getLogs(params: GetLogsOptions, limiter: <T>(fn: () => Promise<T>) => Promise<T>): Promise<{ output: EventLog[] }> {
   if (params.toBlock === undefined || params.fromBlock === undefined) {
     throw new Error(
       "toBlock and fromBlock need to be defined in all calls to getLogs"
@@ -104,32 +106,84 @@ async function _getLogs(params: GetLogsOptions): Promise<{ output: EventLog[] }>
   let blockSpan = totalBlocks;
   let currentBlock = params.fromBlock;
   const provider = params.provider ?? getProvider(params.chain, true);
-  // block ranges are inclusive on both ends, so a single block range (fromBlock === toBlock) still needs a request
+
+  // Acquire the per-chain concurrency slot per actual RPC call so parallel chunk windows
+  // never exceed getParallelGetLogsLimit(chain) across concurrent getLogs calls.
+  const fetchOneChunk = async (from: number, to: number): Promise<EventLog[]> => {
+    const partLogs = await limiter(() => provider.getLogs({ ...filter, fromBlock: from, toBlock: to }));
+    recordLogs('rpc', params.chain, partLogs.length);
+    return partLogs as EventLog[];
+  };
+
+  const narrowSpanOrThrow = (from: number, to: number, e: any): number => {
+    if (ENV_CONSTANTS.GET_LOGS_DEBUG)
+      debugLog(`Error fetching logs for chain ${params.chain} blocks: ${from}-${to} blockSpan: ${blockSpan}. ${formError(e, { chain: params.chain, target: params.target, provider })}`)
+    const nextSpan = narrowBlockSpan(to - from + 1, e);
+    if (nextSpan === undefined || nextSpan < minBlockSpan) throw e; // unformatted: callers read its per-rpc errors
+    return nextSpan;
+  };
+
+  // Fetch an exact [rangeFrom, rangeTo] sequentially, narrowing blockSpan on range-too-wide errors.
+  const fetchRangeSequential = async (rangeFrom: number, rangeTo: number): Promise<EventLog[]> => {
+    const out: EventLog[] = [];
+    let cur = rangeFrom;
+    while (cur <= rangeTo) {
+      const end = Math.min(rangeTo, cur + blockSpan - 1);
+      try {
+        const partLogs = await fetchOneChunk(cur, end);
+        for (let i = 0; i < partLogs.length; i++) out.push(partLogs[i]);
+        cur = end + 1;
+      } catch (e) {
+        const nextSpan = narrowSpanOrThrow(cur, end, e);
+        blockSpan = nextSpan;
+      }
+    }
+    return out;
+  };
+
+  // Phase 1: Establish a working blockSpan with the first chunk (also completes single-chunk calls).
   while (currentBlock <= params.toBlock) {
     const nextBlock = Math.min(params.toBlock, currentBlock + blockSpan - 1);
-    let logParams = {
-      ...filter,
-      fromBlock: currentBlock,
-      toBlock: nextBlock
-    }
     try {
-      const partLogs = await provider.getLogs(logParams);
-      recordLogs('rpc', params.chain, partLogs.length);
-      for (let i = 0; i < partLogs.length; i++) logs.push(partLogs[i] as EventLog);
+      const partLogs = await fetchOneChunk(currentBlock, nextBlock);
+      for (let i = 0; i < partLogs.length; i++) logs.push(partLogs[i]);
       currentBlock = nextBlock + 1;
+      break;
     } catch (e) {
-
-      if (ENV_CONSTANTS.GET_LOGS_DEBUG)
-        debugLog(`Error fetching logs for chain ${params.chain} blockSpan: ${blockSpan}. ${formError(e, { chain: params.chain, target: params.target, provider })}`)
-
-      const nextSpan = narrowBlockSpan(nextBlock - currentBlock + 1, e);
-      if (nextSpan === undefined || nextSpan < minBlockSpan) {
-        const error = formError(e, { chain: params.chain, target: params.target, provider })
-        error.message = `[chain: ${params.chain}] ${(error as any)?.message} params: ${JSON.stringify(logParams)}`
-        throw e;
-      }
+      const nextSpan = narrowSpanOrThrow(currentBlock, nextBlock, e);
       blockSpan = nextSpan;
     }
+  }
+
+  // Phase 2: Once blockSpan is established, fetch remaining chunks in ordered parallel windows.
+  const windowConcurrency = Math.max(
+    1,
+    Math.min(PARALLEL_LOG_CHUNK_MAX, getParallelGetLogsLimit(params.chain ?? 'ethereum', getProviderUrl(provider)))
+  );
+  while (currentBlock <= params.toBlock) {
+    const batch: Array<{ from: number; to: number }> = [];
+    let cursor = currentBlock;
+    for (let i = 0; i < windowConcurrency && cursor <= params.toBlock; i++) {
+      const end = Math.min(params.toBlock, cursor + blockSpan - 1);
+      batch.push({ from: cursor, to: end });
+      cursor = end + 1;
+    }
+
+    const settled = await Promise.allSettled(batch.map(({ from, to }) => fetchOneChunk(from, to)));
+    for (let i = 0; i < settled.length; i++) {
+      const res = settled[i];
+      const { from, to } = batch[i];
+      if (res.status === 'fulfilled') {
+        for (let j = 0; j < res.value.length; j++) logs.push(res.value[j]);
+      } else {
+        const e = res.reason;
+        const nextSpan = narrowSpanOrThrow(from, to, e);
+        blockSpan = Math.min(blockSpan, nextSpan);
+        const recovered = await fetchRangeSequential(from, to);
+        for (let j = 0; j < recovered.length; j++) logs.push(recovered[j]);
+      }
+    }
+    currentBlock = cursor;
   }
   if (params.keys.length > 0) {
     if (params.keys[0] !== "topics") {
