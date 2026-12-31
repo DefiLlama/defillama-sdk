@@ -163,6 +163,71 @@ export function getWhitelistedRPCs(chain: string): string[] {
   return []
 }
 
+// Comma-separated hostnames, wildcards (*.example.com), host/path prefixes (api.onfinality.io/public), or full URLs.
+// Supports both global BLACKLISTED_RPC_HOSTS and per-chain <CHAIN>_BLACKLISTED_RPC_HOSTS (with SDK_/LLAMA_SDK_ prefixes).
+export function getBlacklistedRpcHosts(chain?: string): string[] {
+  const raw = [
+    getEnvValue('BLACKLISTED_RPC_HOSTS'),
+    chain ? getEnvValue(chain + '_BLACKLISTED_RPC_HOSTS') : undefined,
+  ].filter(Boolean).join(',')
+  if (!raw) return []
+  return raw.split(',').map(s => s.trim().toLowerCase()).filter(Boolean)
+}
+
+function parseBlacklistEntry(entry: string): { host: string; pathPrefix?: string } | null {
+  let normalized = entry.trim().toLowerCase()
+  if (!normalized) return null
+  if (/^https?:\/\//.test(normalized)) {
+    try {
+      const parsed = new URL(normalized)
+      const path = parsed.pathname.replace(/\/+$/, '')
+      return { host: parsed.hostname.toLowerCase(), pathPrefix: path || undefined }
+    } catch {
+      return null
+    }
+  }
+  normalized = normalized.replace(/^\*\./, '').replace(/^\./, '')
+  const slashIdx = normalized.indexOf('/')
+  if (slashIdx !== -1) {
+    const host = normalized.slice(0, slashIdx).replace(/:\d+$/, '')
+    const path = normalized.slice(slashIdx).replace(/\/+$/, '')
+    return host ? { host, pathPrefix: path || undefined } : null
+  }
+  const host = normalized.replace(/:\d+$/, '')
+  return host ? { host } : null
+}
+
+function matchesBlacklist(url: string, entries: { host: string; pathPrefix?: string }[]): boolean {
+  if (!entries.length) return false
+  let hostname: string
+  let pathname: string
+  try {
+    const parsed = new URL(url)
+    hostname = parsed.hostname.toLowerCase()
+    pathname = parsed.pathname.toLowerCase()
+  } catch {
+    return false
+  }
+  for (const { host, pathPrefix } of entries) {
+    const hostMatch = hostname === host || hostname.endsWith('.' + host)
+    if (!hostMatch) continue
+    if (!pathPrefix) return true
+    if (pathname === pathPrefix || pathname.startsWith(pathPrefix + '/')) return true
+  }
+  return false
+}
+
+export function isBlacklistedRpcHost(url: string, chain?: string): boolean {
+  const entries = getBlacklistedRpcHosts(chain).map(parseBlacklistEntry).filter(Boolean) as { host: string; pathPrefix?: string }[]
+  return matchesBlacklist(url, entries)
+}
+
+export function filterBlacklistedRPCs(rpcs: string[], chain?: string): string[] {
+  const entries = getBlacklistedRpcHosts(chain).map(parseBlacklistEntry).filter(Boolean) as { host: string; pathPrefix?: string }[]
+  if (!entries.length) return rpcs
+  return rpcs.filter(url => !matchesBlacklist(url, entries))
+}
+
 let skipBlockValidationChainSet: Set<string> | null = null
 
 export function shouldSkipBlockValidation(chain: string): boolean {

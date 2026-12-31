@@ -5,6 +5,8 @@ describe('chains.rpc endpoints', () => {
     delete process.env.FOOCHAIN_RPC
     delete process.env.SDK_FOOCHAIN_RPC
     delete process.env.FOOCHAIN_WHITELISTED_RPC
+    delete process.env.BLACKLISTED_RPC_HOSTS
+    delete process.env.FOOCHAIN_BLACKLISTED_RPC_HOSTS
     delete process.env.MY_CUSTOM_ENDPOINT
   })
 
@@ -46,6 +48,17 @@ describe('chains.rpc endpoints', () => {
     expect(getEndpoints('foochain', 'https://default.io', { envKey: 'MY_CUSTOM_ENDPOINT' })).toEqual(['https://wl.io', 'https://wl2.io'])
     expect(getEndpoints('foochain', undefined, { fallback: 'https://fallback.io' })).toEqual(['https://wl.io', 'https://wl2.io'])
     expect(getEndpoints('foochain')).toEqual(['https://wl.io', 'https://wl2.io'])
+  })
+
+  test('BLACKLISTED_RPC_HOSTS and <CHAIN>_BLACKLISTED_RPC_HOSTS filter endpoints', () => {
+    process.env.BLACKLISTED_RPC_HOSTS = '1rpc.io, *.thirdweb.com'
+    process.env.FOOCHAIN_BLACKLISTED_RPC_HOSTS = 'bad.example'
+    expect(getEndpoints('foochain', [
+      'https://public.1rpc.io/foo',
+      'https://123.rpc.thirdweb.com',
+      'https://bad.example/rpc',
+      'https://good.example/rpc',
+    ])).toEqual(['https://good.example/rpc'])
   })
 
   test('fallback used when neither env nor defaults exist', () => {

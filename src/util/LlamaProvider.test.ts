@@ -329,3 +329,33 @@ test.each([
   expect(await p.call({ to: TARGET, data: '0x02' })).toBe(RESULT)
   expect(BAD in p.rpcCooldownUntil).toBe(coolsDown)
 })
+
+test('BLACKLISTED_RPC_HOSTS and <CHAIN>_BLACKLISTED_RPC_HOSTS exclude matching regular and archival RPCs', async () => {
+  process.env.BLACKLISTED_RPC_HOSTS = 'rpc.thirdweb.com,1rpc.io,api.onfinality.io/public'
+  process.env.TESTBLACKLIST_BLACKLISTED_RPC_HOSTS = 'chain-bad.example'
+  process.env.TESTBLACKLIST_RPC = [
+    'https://1.rpc.thirdweb.com',
+    'https://public.1rpc.io/eth',
+    'https://eth.api.onfinality.io/public',
+    'https://eth.api.onfinality.io/rpc?apikey=secret',
+    'https://chain-bad.example/rpc',
+    'https://good.example/rpc',
+  ].join(',')
+  process.env.TESTBLACKLIST_ARCHIVAL_RPC = 'https://archive.1rpc.io/eth,https://archive-good.example/rpc'
+  try {
+    const p = getProvider('testblacklist' as any) as any
+    await p._isReady
+    const allRegular = [...p.rpcs, ...p.reserveRpcs].map((r: any) => r.url)
+    const allArchival = [...p.archivalRPCs, ...p.reserveArchivalRPCs].map((r: any) => r.url)
+    expect(allRegular).toEqual([
+      'https://eth.api.onfinality.io/rpc?apikey=secret',
+      'https://good.example/rpc',
+    ])
+    expect(allArchival).toEqual(['https://archive-good.example/rpc'])
+  } finally {
+    delete process.env.BLACKLISTED_RPC_HOSTS
+    delete process.env.TESTBLACKLIST_BLACKLISTED_RPC_HOSTS
+    delete process.env.TESTBLACKLIST_RPC
+    delete process.env.TESTBLACKLIST_ARCHIVAL_RPC
+  }
+})

@@ -1,4 +1,4 @@
-import { getArchivalRPCs, getBatchMaxCount, getChainId, getChainRPCs, getDefaultChunkSize, getEnvMulticallAddress, getEnvCacheFolder, getEnvRPC, getEnvValue, getMaxParallelRequests, getParallelGetLogsLimit, } from './env'
+import { filterBlacklistedRPCs, getArchivalRPCs, getBatchMaxCount, getBlacklistedRpcHosts, getChainId, getChainRPCs, getDefaultChunkSize, getEnvMulticallAddress, getEnvCacheFolder, getEnvRPC, getEnvValue, getMaxParallelRequests, getParallelGetLogsLimit, isBlacklistedRpcHost, } from './env'
 
 import { ChainApi } from '../ChainApi'
 
@@ -168,4 +168,29 @@ test("getChainRPCs", async () => {
   const chainRPCsAfter = getChainRPCs("testchain")
   expect(chainRPCsAfter).toBe('http://localhost:8545,http://localhost:8546') // value from process.env
   delete process.env['TESTCHAIN_RPC'];
+});
+
+test("BLACKLISTED_RPC_HOSTS and <CHAIN>_BLACKLISTED_RPC_HOSTS", () => {
+  try {
+    process.env.SDK_BLACKLISTED_RPC_HOSTS = '1rpc.io, *.thirdweb.com, https://api.onfinality.io/public'
+    process.env.TESTCHAIN_BLACKLISTED_RPC_HOSTS = 'bad.example'
+    expect(getBlacklistedRpcHosts('testchain')).toEqual([
+      '1rpc.io', '*.thirdweb.com', 'https://api.onfinality.io/public', 'bad.example',
+    ])
+    expect(isBlacklistedRpcHost('https://public.1rpc.io/eth', 'testchain')).toBe(true)
+    expect(isBlacklistedRpcHost('https://not1rpc.io/eth', 'testchain')).toBe(false)
+    expect(isBlacklistedRpcHost('https://1.rpc.thirdweb.com', 'testchain')).toBe(true)
+    expect(isBlacklistedRpcHost('https://eth.api.onfinality.io/public', 'testchain')).toBe(true)
+    expect(isBlacklistedRpcHost('https://eth.api.onfinality.io/rpc?apikey=123', 'testchain')).toBe(false)
+    expect(isBlacklistedRpcHost('https://bad.example/rpc', 'testchain')).toBe(true)
+    expect(isBlacklistedRpcHost('https://bad.example/rpc', 'otherchain')).toBe(false)
+    expect(filterBlacklistedRPCs([
+      'https://public.1rpc.io/eth',
+      'https://good.example/rpc',
+      'https://bad.example/rpc',
+    ], 'testchain')).toEqual(['https://good.example/rpc'])
+  } finally {
+    delete process.env.SDK_BLACKLISTED_RPC_HOSTS
+    delete process.env.TESTCHAIN_BLACKLISTED_RPC_HOSTS
+  }
 });

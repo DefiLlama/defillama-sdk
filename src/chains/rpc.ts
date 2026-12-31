@@ -10,7 +10,7 @@
  */
 import axios, { AxiosRequestConfig } from "axios";
 import pLimit from "p-limit";
-import { getEnvRPC, getEnvValue, getWhitelistedRPCs } from "../util/env";
+import { filterBlacklistedRPCs, getEnvRPC, getEnvValue, getWhitelistedRPCs } from "../util/env";
 import { formError, sleep } from "../util/common";
 import { debugLog } from "../util/debugLog";
 import { registerEndpoints } from "../util/callStats";
@@ -85,15 +85,15 @@ export function getEndpoints(chain: string | undefined, defaults?: Endpoints, { 
 
 function _getEndpoints(chain: string | undefined, defaults?: Endpoints, { envKey, fallback, }: { envKey?: string, fallback?: Endpoints } = {}): string[] {
   if (chain) {
-    const whitelisted = toEndpointList(getWhitelistedRPCs(chain))
+    const whitelisted = filterBlacklistedRPCs(toEndpointList(getWhitelistedRPCs(chain)), chain)
     if (whitelisted.length) return whitelisted
   }
   let fromEnv: string | undefined
   if (envKey) fromEnv = getEnvValue(envKey)
   else if (chain) fromEnv = getEnvRPC(chain)
-  const list = [...new Set([...toEndpointList(fromEnv), ...toEndpointList(defaults)])]
+  const list = filterBlacklistedRPCs([...new Set([...toEndpointList(fromEnv), ...toEndpointList(defaults)])], chain)
   if (list.length) return list
-  const fallbackList = toEndpointList(fallback)
+  const fallbackList = filterBlacklistedRPCs(toEndpointList(fallback), chain)
   if (fallbackList.length) return fallbackList
   throw new Error(`No RPC endpoint configured for chain "${chain ?? '-'}"${envKey ? ` (env ${envKey})` : chain ? ` (env ${chain.toUpperCase()}_RPC)` : ''}`)
 }

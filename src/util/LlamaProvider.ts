@@ -1,6 +1,6 @@
 import { AbstractProvider, AddressLike, Block, BlockTag, FallbackProvider, Filter, FilterByBlockHash, JsonRpcProvider, Log, TransactionRequest } from "ethers";
 import providerList from '../providers.json'
-import { getArchivalRPCs, getChainId, getChainRPCs, getEnvValue, getWhitelistedRPCs, ENV_CONSTANTS } from './env';
+import { filterBlacklistedRPCs, getArchivalRPCs, getChainId, getChainRPCs, getEnvValue, getWhitelistedRPCs, ENV_CONSTANTS } from './env';
 import { debugLog, debugTable } from './debugLog';
 import { Chain } from "../types";
 import axios from "axios";
@@ -505,12 +505,13 @@ export function isEvmChain(chain: string): boolean {
   return false
 }
 
-function createProvider(name: string, rpcString: string, chainId = 400069, archivalRPCList: string[] = []): AbstractProvider | null {
+function createProvider(name: string, rpcString: string, chainId = 400069, archivalRPCList: string[] = [], rpcKey = name): AbstractProvider | null {
   chainId = getChainId(name, chainId)
   const networkish = { name, chainId }
-  let rpcList = rpcString.split(',')
+  let rpcList = filterBlacklistedRPCs(rpcString.split(',').map(u => u.trim()).filter(Boolean), rpcKey)
+  archivalRPCList = filterBlacklistedRPCs(archivalRPCList.map(u => u.trim()).filter(Boolean), rpcKey)
 
-  if (getEnvValue('HISTORICAL')) {
+  if (getEnvValue('HISTORICAL') && rpcList.length) {
     if (chainId === 1) {
       debugLog("RPC providers set to historical, only the first RPC provider will be used")
     }
@@ -575,7 +576,7 @@ export function getProvider(chain: Chain = "ethereum", _getArchivalNode = false)
     return null
   }
   if (!providers[chainKey])
-    providers[chainKey] = createProvider(chain, rpcList, (providerList as any)[chain]?.chainId, archivalRPCList) as any
+    providers[chainKey] = createProvider(chain, rpcList, (providerList as any)[chain]?.chainId, archivalRPCList, rpcKey) as any
   return providers[chainKey]
 }
 
