@@ -675,3 +675,19 @@ test("Balances - starknet padding leaves other chains and skipChain alone", asyn
   cg.addCGToken('ethereum', 5)
   expect(cg.getBalances()).toEqual({ 'coingecko:ethereum': 5 })
 })
+
+test("Balances - Injective Peggy tokens keep their Ethereum key in labels and tags", () => {
+  const balances = new Balances({ chain: 'injective' })
+  const address = '0xdac17f958d2ee523a2206206994597c13d831ec7'
+  const token = 'peggy' + address
+  balances.add(token, 100, { label: 'deposits', tag: 'pool' })
+  balances.add(token, 50, { label: 'deposits', tags: ['pool', 'stable'], tag: 'vault' })
+
+  const total = { [`ethereum:${address}`]: 150 }
+  expect(balances.getBalances()).toEqual(total)
+  expect(balances.getBreakdownBalances().deposits.getBalances()).toEqual(total)
+  const tagged = balances.getTaggedBalances()
+  expect(tagged.pool.getBalances()).toEqual(total)
+  expect(tagged.stable.getBalances()).toEqual({ [`ethereum:${address}`]: 50 })
+  expect(tagged.vault.getBalances()).toEqual({ [`ethereum:${address}`]: 50 })
+})

@@ -77,9 +77,11 @@ export class Balances {
     this._addResolved(token, balance, getOptions({ optionsOrLabel, options }))
   }
 
-  private _addResolved(token: string, balance: any, opts: BalancesOptions) {
+  private _addResolved(inputToken: string, balance: any, opts: BalancesOptions) {
     const { label, skipChain, tag, tags, isUSDValue } = opts
 
+    // Labels and tags resolve the chain independently, so pass them the original token.
+    let token = inputToken
     if (token.includes('/')) token = token.replace(/\//g, ':')
     const isIBCToken = token.startsWith('ibc:')
     let chain: string | undefined = this.chain
@@ -104,7 +106,7 @@ export class Balances {
 
     if (label) {
       const sub = this._breakdownBalances[label] ?? (this._breakdownBalances[label] = new Balances({ chain: this.chain, timestamp: this.timestamp }))
-      sub._addResolved(token, balance, { skipChain, isUSDValue })
+      sub._addResolved(inputToken, balance, { skipChain, isUSDValue })
     }
 
     if (tag || (tags && tags.length > 0)) {
@@ -113,15 +115,15 @@ export class Balances {
         for (let i = 0; i < tags.length; i++) {
           const t = tags[i]
           const sub = this._taggedBalances[t] ?? (this._taggedBalances[t] = new Balances({ chain: this.chain, timestamp: this.timestamp }))
-          sub._addResolved(token, balance, { skipChain, isUSDValue })
+          sub._addResolved(inputToken, balance, { skipChain, isUSDValue })
         }
         if (hasTag && !tags.includes(tag!)) {
           const sub = this._taggedBalances[tag!] ?? (this._taggedBalances[tag!] = new Balances({ chain: this.chain, timestamp: this.timestamp }))
-          sub._addResolved(token, balance, { skipChain, isUSDValue })
+          sub._addResolved(inputToken, balance, { skipChain, isUSDValue })
         }
       } else if (hasTag) {
         const sub = this._taggedBalances[tag!] ?? (this._taggedBalances[tag!] = new Balances({ chain: this.chain, timestamp: this.timestamp }))
-        sub._addResolved(token, balance, { skipChain, isUSDValue })
+        sub._addResolved(inputToken, balance, { skipChain, isUSDValue })
       }
     }
   }
