@@ -691,3 +691,17 @@ test("Balances - Injective Peggy tokens keep their Ethereum key in labels and ta
   expect(tagged.stable.getBalances()).toEqual({ [`ethereum:${address}`]: 50 })
   expect(tagged.vault.getBalances()).toEqual({ [`ethereum:${address}`]: 50 })
 })
+
+test("Balances - Injective Peggy breakdowns respect skipChain and USD values", () => {
+  const balances = new Balances({ chain: 'injective' })
+  const address = '0xdac17f958d2ee523a2206206994597c13d831ec7'
+  const token = 'peggy' + address
+  const options = { label: 'deposits', tag: 'pool' }
+  balances.add(token, 100, { ...options, skipChain: true })
+  balances.add(token, 25, { ...options, isUSDValue: true })
+
+  for (const entry of [balances, balances.getBreakdownBalances().deposits, balances.getTaggedBalances().pool]) {
+    expect(entry.getBalances()).toEqual({ [token]: 100 })
+    expect(entry._usdBalances).toEqual({ [`ethereum:${address}`]: 25 })
+  }
+})
