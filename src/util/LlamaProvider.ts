@@ -1,4 +1,4 @@
-import { AbstractProvider, AddressLike, Block, BlockTag, FallbackProvider, Filter, FilterByBlockHash, JsonRpcProvider, Log, TransactionRequest } from "ethers";
+import { AbstractProvider, AddressLike, Block, BlockTag, FallbackProvider, Filter, FilterByBlockHash, isHexString, JsonRpcProvider, Log, TransactionRequest } from "ethers";
 import providerList from '../providers.json'
 import { getArchivalRPCs, getChainId, getChainRPCs, getEnvValue, getWhitelistedRPCs, ENV_CONSTANTS } from './env';
 import { debugLog, debugTable } from './debugLog';
@@ -9,6 +9,7 @@ import { CUSTOM_MULTICALL_ADDRESSES, DEPLOYMENT_BLOCK, MULTICALL_V3_ADDRESS } fr
 import { tronToEvmAddress } from "./common";
 
 const RPC_FAILURE_COOLDOWN_MS = 30_000;
+export const checkEmptyLogs = Symbol('checkEmptyLogs')
 const REVERT_PATTERN = /revert|invalid opcode|invalid jump|stack underflow|stack overflow|bad instruction/i;
 
 let buildProviders: any = undefined
@@ -263,6 +264,14 @@ export class LlamaProvider extends FallbackProvider {
         recordMethod(method, this.chainName) // per attempt: call stats count requests, not successes
         const result = await (httpRPC as any)[method](runner.url, params)
         if (this.rpcCooldownUntil[runner.url]) delete this.rpcCooldownUntil[runner.url]
+        if (method === 'getLogs' && !result.length && params[0]?.[checkEmptyLogs] && i + 1 < runners.length) {
+          // A successful empty stands if the single extra attempt fails. Leave the other RPC's cooldown alone.
+          const next = nextLogRPC(runners, i)
+          if (next) {
+            recordMethod(method, this.chainName)
+            return httpRPC.getLogs(next, params, true).catch(() => result)
+          }
+        }
         return result
       } catch (e: any) {
         // rpcPost throws the `error` object of the JSON-RPC response as is, everything else (transport, timeout,
@@ -283,6 +292,9 @@ export class LlamaProvider extends FallbackProvider {
   }
 
 }
+
+// Capture the originals before callers can wrap the prototype and then import the log utilities.
+export const { getLogs: stockGetLogs, _performAction: stockPerformAction } = LlamaProvider.prototype
 
 export function getEVMProvidersConfigMap(): ProviderConfigMap {
   return buildProviders ?? providerList
@@ -441,6 +453,55 @@ function toHex(n: number | string) {
   return '0x' + n.toString(16)
 }
 
+function nextLogRPC(runners: ProviderWithURL[], current: number) {
+  const tried = new Set<string>()
+  for (let i = 0; i < runners.length; i++) {
+    const { url } = runners[i]
+    let parsed: URL
+    try { parsed = new URL(url) } catch { continue }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') continue
+    parsed.hash = ''
+    if (i > current && !tried.has(parsed.href)) return url
+    tried.add(parsed.href)
+  }
+}
+
+function logQuantity(value: unknown): number {
+  if (typeof value === 'string' && /^(?:0x[0-9a-f]+|[0-9]+)$/i.test(value)) value = Number(value)
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) throw new Error('Invalid log quantity')
+  return value
+}
+
+// Check the whole secondary reply before parseInt and the compatibility assignment to index.
+function validSecondaryLogs(rows: any[], filter: { fromBlock: number, toBlock: number, address?: string, topics: Filter['topics'] }) {
+  const seen = new Set<string>()
+  for (const row of rows) {
+    if (!row || (row.removed !== undefined && row.removed !== false) ||
+        !isHexString(row.blockHash, 32) || !isHexString(row.transactionHash, 32) ||
+        !isHexString(row.address, 20) || !isHexString(row.data, true) ||
+        !Array.isArray(row.topics) || row.topics.length > 4 ||
+        !row.topics.every((topic: unknown) => isHexString(topic, 32))) return false
+
+    const block = logQuantity(row.blockNumber)
+    if (block < filter.fromBlock || block > filter.toBlock) return false
+    logQuantity(row.transactionIndex)
+    const index = logQuantity(row.logIndex)
+    if (row.index !== undefined && logQuantity(row.index) !== index) return false
+    const key = row.transactionHash.toLowerCase() + ':' + index
+    if (seen.has(key)) return false
+    seen.add(key)
+
+    if (filter.address !== undefined && row.address.toLowerCase() !== filter.address.toLowerCase()) return false
+    if (filter.topics && filter.topics.length > row.topics.length) return false
+    if (!filter.topics?.every((topic, i) => {
+      if (topic === null) return true
+      const choices = Array.isArray(topic) ? topic : [topic]
+      return !choices.length || choices.some(t => t.toLowerCase() === row.topics[i].toLowerCase())
+    })) return false
+  }
+  return rows.length > 0
+}
+
 const RPC_HARD_DEADLINE_GRACE_MS = 10_000
 
 // Some rpcs put the actual reason of a JSON-RPC error in `data` and leave `message` generic, which logs.range.ts needs to see:
@@ -477,9 +538,11 @@ export function getHttpErrorReason(body: any): string | undefined {
 // free plan", sentio: 429 "public eth_getLogs is limited to 100 blocks", pharos: 400 "The block range is too large ..."). axios drops
 // the body and reports only "Request failed with status code 400", so getLogs could not tell a too-wide range from a dead host.
 // The reason is appended to that message; it stays an Error instance, so it is still handled as an rpc failure and never as a revert.
-async function rpcPost(rpc: string, method: string, params: any[], timeoutEnvKey: string, defaultTimeout: string): Promise<any> {
+async function rpcPost(rpc: string, method: string, params: any[], timeoutEnvKey: string, defaultTimeout: string, secondary = false): Promise<any> {
   let data: any
-  const timeout = +(getEnvValue(timeoutEnvKey, defaultTimeout) as any)
+  let timeout = Number(getEnvValue(timeoutEnvKey, defaultTimeout))
+  if (secondary && (!Number.isSafeInteger(timeout) || timeout <= 0 || timeout + RPC_HARD_DEADLINE_GRACE_MS > 2_147_483_647))
+    timeout = Number(defaultTimeout)
   // axios `timeout` only fires on an idle socket. An rpc that keeps the connection busy without ever completing the answer
   // (seen on evm-rpc.archive.nibiru.fi under load: one eth_getLogs still pending after 15 minutes) held the whole run until
   // the runner killed it, so the request also gets a hard deadline.
@@ -494,6 +557,8 @@ async function rpcPost(rpc: string, method: string, params: any[], timeoutEnvKey
   }
   if (!data || typeof data !== 'object' || Array.isArray(data))
     throw new Error(`${method} on ${rpc}: not a JSON-RPC response: ${String(data).slice(0, 120)}`)
+  if (secondary && (deadline?.aborted || data.jsonrpc !== '2.0' || data.id !== 1 || 'error' in data))
+    throw new Error('Invalid secondary log response')
   if (data.error) throw data.error
   if (!Object.prototype.hasOwnProperty.call(data, 'result'))
     throw new Error(`${method} on ${rpc}: response has no result field: ${JSON.stringify(data).slice(0, 120)}`)
@@ -536,14 +601,15 @@ const httpRPC = {
     if (typeof result !== 'string') throw new Error(`eth_call on ${rpc}: bad result ${JSON.stringify(result)}`)
     return result;
   },
-  getLogs: async (rpc: string, params: any): Promise<any> => {
+  getLogs: async (rpc: string, params: any, secondary = false): Promise<any> => {
     const filter = params[0] ? {
       ...params[0],
       ...(params[0].fromBlock !== undefined ? { fromBlock: toHex(params[0].fromBlock) } : {}),
       ...(params[0].toBlock !== undefined ? { toBlock: toHex(params[0].toBlock) } : {}),
     } : params[0]
-    const result = await rpcPost(rpc, 'eth_getLogs', [filter, ...params.slice(1)], 'LLAMA_PROVIDER_RPC_GET_LOGS_TIMEOUT', '30000')
+    const result = await rpcPost(rpc, 'eth_getLogs', [filter, ...params.slice(1)], 'LLAMA_PROVIDER_RPC_GET_LOGS_TIMEOUT', '30000', secondary)
     if (!Array.isArray(result)) throw new Error(`eth_getLogs on ${rpc}: bad result ${JSON.stringify(result)}`)
+    if (secondary && !validSecondaryLogs(result, params[0])) return []
     result.forEach((i: any) => {
       i.blockNumber = parseInt(i.blockNumber)
       i.transactionIndex = parseInt(i.transactionIndex)

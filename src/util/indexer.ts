@@ -14,7 +14,7 @@ import { formError } from "./common";
 import { INDEXER_METHOD, OTHER_CHAIN, recordLogs, recordMethod } from "./callStats";
 import { DEBUG_LEVEL2, debugLog } from "./debugLog";
 import { ENV_CONSTANTS, getEnvValue } from "./env";
-import { getLogParams, getLogs as getLogsParent, GetLogsTopics } from "./logs";
+import { getLogParams, getLogs as getLogsParent, GetLogsTopics, indexerChild } from "./logs";
 import { createViemFastPathBatchDecoder, normalizeLog, padTopic32 } from "./logs.decode.shared";
 import { GetTransactionOptions } from "./transactions";
 import { normalizeV4Row, parseTransferResponse } from "./indexer.compatibility";
@@ -872,10 +872,11 @@ export async function getLogs(options: IndexerGetLogsOptions): Promise<any[]> {
       // filters to these exact bounds before any decoding or processing here.
       for (let start = breakBlock + 1; start <= toBlock; start += effectiveMaxBlockRange) {
         const end = Math.min(toBlock, start + effectiveMaxBlockRange - 1);
-        const rows = await getLogsParent({
+        const child = {
           ...rawOptions, fromBlock: start, toBlock: end, skipIndexer: true,
-          maxBlockRange: undefined, processor: undefined,
-        });
+          maxBlockRange: undefined, processor: undefined, [indexerChild]: true,
+        };
+        const rows = await getLogsParent(child);
         rows.sort((a, b) => a.blockNumber - b.blockNumber || (a.logIndex ?? a.index) - (b.logIndex ?? b.index));
         await consume(rows, false, start, end);
       }
