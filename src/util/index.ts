@@ -10,6 +10,7 @@ export { convertToBigInt } from "./common"
 import pLimit from 'p-limit';
 import { getParallelGetLogsLimit, ENV_CONSTANTS } from "./env";
 import { getHintedBlockSpan, hasUnhintedRangeComplaint, isRangeTooWideError } from "./logs.range";
+import { checkEmptyLogs, LlamaProvider, stockGetLogs, stockPerformAction } from "./LlamaProvider";
 
 export const runInPromisePool = runInPromisePoolOrig
 
@@ -113,6 +114,9 @@ async function _getLogs(params: GetLogsOptions): Promise<{ output: EventLog[] }>
       toBlock: nextBlock
     }
     try {
+      if (checkEmptyLogs in params && Object.getPrototypeOf(provider) === LlamaProvider.prototype &&
+          provider.getLogs === stockGetLogs && (provider as LlamaProvider)._performAction === stockPerformAction)
+        Object.defineProperty(logParams, checkEmptyLogs, { value: true });
       const partLogs = await provider.getLogs(logParams);
       recordLogs('rpc', params.chain, partLogs.length);
       for (let i = 0; i < partLogs.length; i++) logs.push(partLogs[i] as EventLog);

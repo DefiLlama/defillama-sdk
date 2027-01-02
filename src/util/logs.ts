@@ -13,6 +13,10 @@ import runInPromisePool from "./promisePool";
 import { ENV_CONSTANTS } from "./env";
 import { getHash, tronToEvmAddress } from "./common";
 import { enrichEthersArgsWithNamedProperties, padTopic32 } from "./logs.decode.shared";
+import { checkEmptyLogs } from "./LlamaProvider";
+
+// Survives target and range recursion even when the indexer child skips the indexer.
+export const indexerChild = Symbol("indexerChild");
 
 const currentVersion = "v3";
 
@@ -87,6 +91,7 @@ export async function getLogs(
     maxBlockRange,
   } = options;
 
+  const fullLogs = !options.eventAbi || !options.onlyArgs || options.entireLog;
   const { fromBlock, toBlock, topics, topic, transformLog, chain } =
     await getLogParams(options, false);
 
@@ -318,16 +323,20 @@ export async function getLogs(
         if (onlyIndexer) throw e;
       }
     }
+    const rpc = { chain, target: target!, topic, keys, topics };
+    if (cacheInCloud && !skipCache && !indexerFillsCache && !(indexerChild in options) && !keys.length && fullLogs)
+      Object.assign(rpc, { [checkEmptyLogs]: true });
+
     if (maxBlockRange && (toBlock - fromBlock + 1) > maxBlockRange) {
       const chunks: EventLog[] = [];
       for (let cur = fromBlock; cur <= toBlock; cur += maxBlockRange) {
         const end = Math.min(cur + maxBlockRange - 1, toBlock);
-        const { output } = await getLogsV1({ chain, target: target!, topic: topic as string, keys, topics, fromBlock: cur, toBlock: end });
+        const { output } = await getLogsV1({ ...rpc, fromBlock: cur, toBlock: end });
         for (let i = 0; i < output.length; i++) chunks.push(output[i]);
       }
       return chunks;
     }
-    const { output } = await getLogsV1({ chain, target: target!, topic: topic as string, keys, topics, fromBlock, toBlock });
+    const { output } = await getLogsV1({ ...rpc, fromBlock, toBlock });
     return output;
   }
 
